@@ -62,7 +62,7 @@ const ledgerPlayer = "p1"
 // Player in production. pv holds the voids waiting for their bet.
 func applyEvent(p *state.Player, pv *state.PendingVoids, seq int64, ev state.Event, h state.Handles) {
 	ev.PlayerID = ledgerPlayer
-	p.Apply(&state.Row{Seq: seq, Event: &ev}, h, nil, pv, now)
+	p.Apply(&state.Row{Seq: seq, Event: &ev}, h, nil, nil, pv, now)
 }
 
 // The helpers below apply one event to p with no pending voids.
@@ -104,12 +104,19 @@ func seenOn(p *state.Player, dev uint32, t int64, login bool) {
 // deposits get increasing seq numbers, and voids that miss RecentBets wait in
 // PendingVoids for their bet.
 type ledger struct {
-	p   state.Player
-	pv  *state.PendingVoids
-	seq int64
+	p     state.Player
+	pv    *state.PendingVoids
+	seq   int64
+	clock int64
 }
 
 func newLedger() *ledger { return &ledger{pv: state.NewPendingVoids()} }
+
+func (l *ledger) apply(seq int64, ev state.Event, h state.Handles) {
+	ev.PlayerID = ledgerPlayer
+	l.clock = max(l.clock, ev.OccurredAt)
+	l.p.Apply(&state.Row{Seq: seq, Event: &ev}, h, nil, nil, l.pv, l.clock-state.MaxFutureMs)
+}
 
 func (l *ledger) deposit(t, amountEUR int64, pm uint32) {
 	l.seq++
@@ -117,17 +124,17 @@ func (l *ledger) deposit(t, amountEUR int64, pm uint32) {
 }
 
 func (l *ledger) depositWithSeq(t, seq, amountEUR int64, pm uint32) {
-	applyEvent(&l.p, l.pv, seq, state.Event{Type: state.EventDepositApproved, OccurredAt: t, AmountEURE4: amountEUR},
+	l.apply(seq, state.Event{Type: state.EventDepositApproved, OccurredAt: t, AmountEURE4: amountEUR},
 		state.Handles{Method: pm})
 }
 
 func (l *ledger) bet(id string, t, amountEUR int64) {
-	applyEvent(&l.p, l.pv, 0, state.Event{Type: state.EventBet, EventID: id, OccurredAt: t, AmountEURE4: amountEUR},
+	l.apply(0, state.Event{Type: state.EventBet, EventID: id, OccurredAt: t, AmountEURE4: amountEUR},
 		state.Handles{})
 }
 
 func (l *ledger) void(betID string, t int64) {
-	applyEvent(&l.p, l.pv, 0, state.Event{Type: state.EventBetVoided, OccurredAt: t, VoidedEventID: betID},
+	l.apply(0, state.Event{Type: state.EventBetVoided, OccurredAt: t, VoidedEventID: betID},
 		state.Handles{})
 }
 
@@ -440,10 +447,11 @@ func TestR2CashoutWithoutPlay(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			l := newLedger()
 			tt.build(t, l)
+			deposit, turnover := l.p.TurnoverAt(now)
 			dec := evalWithdrawal(&l.p)
 			if got := fired(dec, R2CashoutWithoutPlay); got != tt.want {
 				t.Fatalf("R2 fired = %v, want %v (turnover %d, deposit %d)",
-					got, tt.want, l.p.TurnoverEUR, l.p.LastDepositEUR)
+					got, tt.want, turnover, deposit)
 			}
 			if !tt.want {
 				return
@@ -455,8 +463,8 @@ func TestR2CashoutWithoutPlay(t *testing.T) {
 			if want := expectE4(t, tt.wantTurnover); r.TurnoverEUR != want {
 				t.Errorf("turnover = %d, want %d", r.TurnoverEUR, want)
 			}
-			if r.DepositEUR != l.p.LastDepositEUR {
-				t.Errorf("deposit = %d, want %d", r.DepositEUR, l.p.LastDepositEUR)
+			if r.DepositEUR != deposit {
+				t.Errorf("deposit = %d, want %d", r.DepositEUR, deposit)
 			}
 		})
 	}
@@ -524,7 +532,7 @@ func TestR2OrderIndependence(t *testing.T) {
 		for _, b := range bets {
 			ops = append(ops, func(l *ledger) { l.bet(b.id, b.t, b.eur) })
 			if b.voided {
-				ops = append(ops, func(l *ledger) { l.void(b.id, b.t+second) })
+				ops = append(ops, func(l *ledger) { l.void(b.id, min(now, b.t+second)) })
 			}
 		}
 
@@ -533,10 +541,9 @@ func TestR2OrderIndependence(t *testing.T) {
 			for _, i := range rng.Perm(len(ops)) {
 				ops[i](l)
 			}
-			if l.p.TurnoverEUR != wantTurnover || l.p.LastDepositT != last.t || l.p.LastDepositEUR != last.eur {
-				t.Fatalf("scenario %d perm %d: turnover %d, last deposit (%d, %d); want %d, (%d, %d)\ndeposits %+v\nbets %+v",
-					scenario, perm, l.p.TurnoverEUR, l.p.LastDepositT, l.p.LastDepositEUR,
-					wantTurnover, last.t, last.eur, deps, bets)
+			if deposit, turnover := l.p.TurnoverAt(now); turnover != wantTurnover || deposit != last.eur {
+				t.Fatalf("scenario %d perm %d: turnover %d, last deposit %d; want %d, %d\ndeposits %+v\nbets %+v",
+					scenario, perm, turnover, deposit, wantTurnover, last.eur, deps, bets)
 			}
 			if l.pv.Len() != 0 {
 				t.Fatalf("scenario %d perm %d: %d voids left pending", scenario, perm, l.pv.Len())
@@ -814,7 +821,7 @@ func TestApprovedPMsStaySortedAndUnique(t *testing.T) {
 	for i, pm := range []uint32{5, 1, 9, 1, 5, 3} {
 		depositApproved(&p, now-int64(i)*minute, int64(i+1), 100, pm)
 	}
-	if want := []uint32{1, 3, 5, 9}; !slices.Equal(p.ApprovedPMs, want) {
+	if want := []state.ApprovedPM{{PM: 1, FirstApprovedT: now - 3*minute}, {PM: 3, FirstApprovedT: now - 5*minute}, {PM: 5, FirstApprovedT: now - 4*minute}, {PM: 9, FirstApprovedT: now - 2*minute}}; !slices.Equal(p.ApprovedPMs, want) {
 		t.Fatalf("ApprovedPMs = %v, want %v", p.ApprovedPMs, want)
 	}
 }
@@ -862,10 +869,10 @@ func TestCombinations(t *testing.T) {
 		}
 	})
 	t.Run("no rule fired gives ALLOW with empty reasons", func(t *testing.T) {
-		p := &state.Player{}
-		depositApproved(p, now-day, 1, 10000, 1)
-		betPlaced(p, "b", now-hour, 10000)
-		dec := Evaluate(Request{Action: Withdrawal, PaymentMethod: 1, PaymentMethodKnown: true}, p, nil, now)
+		l := newLedger()
+		l.deposit(now-day, 10000, 1)
+		l.bet("b", now-hour, 10000)
+		dec := Evaluate(Request{Action: Withdrawal, PaymentMethod: 1, PaymentMethodKnown: true}, &l.p, nil, now)
 		if dec.Outcome != Allow || len(dec.Reasons()) != 0 {
 			t.Fatalf("got %s %v, want ALLOW []", dec.Outcome, rulesOf(dec))
 		}
@@ -939,5 +946,36 @@ func TestEvaluateDoesNotAllocate(t *testing.T) {
 		if allocs := testing.AllocsPerRun(100, func() { _ = Evaluate(req, p, d, now) }); allocs != 0 {
 			t.Fatalf("action %d: Evaluate allocates %.0f times per call, want 0", req.Action, allocs)
 		}
+	}
+}
+
+func TestR5ApprovalEventTime(t *testing.T) {
+	const pm = 7
+	cases := []struct {
+		name      string
+		approvals []int64
+		at        int64
+		want      bool
+	}{
+		{"future approval", []int64{100}, 99, true},
+		{"equal boundary", []int64{100}, 100, false},
+		{"historical query", []int64{100}, -100, true},
+		{"out of order same method", []int64{200, 50, 150}, 50, false},
+		{"before earliest", []int64{200, 50, 150}, 49, true},
+		{"unix zero", []int64{0}, 0, false},
+		{"before unix zero", []int64{0}, -1, true},
+		{"negative approval", []int64{-50}, -50, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var p state.Player
+			for i, at := range tc.approvals {
+				depositApproved(&p, at, int64(i+1), 1, pm)
+			}
+			got := fired(Evaluate(Request{Action: Withdrawal, PaymentMethod: pm, PaymentMethodKnown: true}, &p, nil, tc.at), R5NewPayoutMethod)
+			if got != tc.want {
+				t.Fatalf("R5 fired = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

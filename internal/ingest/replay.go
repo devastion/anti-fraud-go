@@ -11,14 +11,14 @@ import (
 	"github.com/devastion/anti-fraud-go/internal/state"
 )
 
-// DefaultReplayChunk is how many replayed events are applied at once. Voids in
-// a chunk share one bet lookup.
+// DefaultReplayChunk is how many replayed events are applied at once. Bet
+// and void lookups are batched within each chunk.
 const DefaultReplayChunk = 8192
 
 // ReplayLog is the part of the durable log that replay reads.
 type ReplayLog interface {
 	StreamEvents(ctx context.Context, afterSeq int64, fn func(seq int64, ev *state.Event) error) error
-	LookupBets(ctx context.Context, ids []string) (map[string]state.BetRef, error)
+	state.EventLookup
 }
 
 // Replay applies every logged event after the state's watermark, in seq order,
@@ -28,8 +28,8 @@ type ReplayLog interface {
 // The caller must be the only mutator of st.
 //
 // Replay applies exactly what the live writer applied, so the result does not
-// depend on chunking: voids are resolved against the bet's seq, a bet logged
-// after its void leaves the void pending, and pruning follows the log clock.
+// depend on chunking: lookups respect sequence order, and pruning follows
+// the log clock.
 func Replay(ctx context.Context, log ReplayLog, st *state.State, chunk int) (int64, error) {
 	if chunk <= 0 {
 		chunk = DefaultReplayChunk

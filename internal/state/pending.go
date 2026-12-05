@@ -1,6 +1,6 @@
 package state
 
-// PendingVoidsRetentionMs is how long a void waits for its bet.
+// PendingVoidsRetentionMs is how long a pending void is cached in memory.
 const PendingVoidsRetentionMs = 60 * 60 * 1000
 
 // pendingVoid is a void waiting for its bet.
@@ -12,39 +12,51 @@ type pendingVoid struct {
 // PendingVoids holds voids that arrived before their bet, keyed by the bet's
 // eventId. Not safe for concurrent use; only the writer touches it.
 type PendingVoids struct {
-	m map[string]pendingVoid
+	m map[string]map[string]pendingVoid
 }
 
 // NewPendingVoids returns an empty set.
 func NewPendingVoids() *PendingVoids {
-	return &PendingVoids{m: make(map[string]pendingVoid)}
+	return &PendingVoids{m: make(map[string]map[string]pendingVoid)}
 }
 
 // Add records a void by playerID for betID that occurred at t.
 func (pv *PendingVoids) Add(betID, playerID string, t int64) {
-	pv.m[betID] = pendingVoid{player: playerID, t: t}
+	if pv.m[betID] == nil {
+		pv.m[betID] = make(map[string]pendingVoid)
+	}
+	pv.m[betID][playerID] = pendingVoid{player: playerID, t: t}
 }
 
-// Take removes the void pending for betID and reports whether there was one
-// from playerID. A void from another player does not apply to this bet (as
-// for a bet found in memory) and stays pending until it is pruned.
-func (pv *PendingVoids) Take(betID, playerID string) bool {
-	if v, ok := pv.m[betID]; !ok || v.player != playerID {
-		return false
-	}
+// Take removes all candidates for the arrived bet and reports whether its owner
+// had a pending void, returning its occurrence time. Candidates belonging
+// to other players cannot apply.
+func (pv *PendingVoids) Take(betID, playerID string) (int64, bool) {
+	v, ok := pv.m[betID][playerID]
 	delete(pv.m, betID)
-	return true
+	return v.t, ok
 }
 
 // Prune drops voids that occurred more than PendingVoidsRetentionMs before now.
 func (pv *PendingVoids) Prune(now int64) {
 	cutoff := now - PendingVoidsRetentionMs
-	for id, v := range pv.m {
-		if v.t < cutoff {
+	for id, candidates := range pv.m {
+		for player, v := range candidates {
+			if v.t < cutoff {
+				delete(candidates, player)
+			}
+		}
+		if len(candidates) == 0 {
 			delete(pv.m, id)
 		}
 	}
 }
 
 // Len returns the number of pending voids.
-func (pv *PendingVoids) Len() int { return len(pv.m) }
+func (pv *PendingVoids) Len() int {
+	n := 0
+	for _, candidates := range pv.m {
+		n += len(candidates)
+	}
+	return n
+}

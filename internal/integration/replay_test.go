@@ -47,6 +47,12 @@ func (a *app) quiesced(fn func()) {
 	}
 }
 
+func (a *app) pendingVoids() (n int) {
+	a.t.Helper()
+	a.quiesced(func() { n = a.st.Pending.Len() })
+	return n
+}
+
 func TestSnapshotPlusTailReplayEqualsFullReplay(t *testing.T) {
 	a := newApp(t)
 	ctx := context.Background()
@@ -59,7 +65,7 @@ func TestSnapshotPlusTailReplayEqualsFullReplay(t *testing.T) {
 		a.ingest(t0, e)
 	}
 	a.ingest(t0, []ev{bet("dup", "a-p", "1.00", t0), bet("dup", "a-p", "1.00", t0)})
-	if n := a.st.Pending.Len(); n != 2 {
+	if n := a.pendingVoids(); n != 2 {
 		t.Fatalf("pending voids before the snapshot = %d, want 2", n)
 	}
 	// Turnover 70 ("next") of a 100 deposit.
@@ -78,7 +84,7 @@ func TestSnapshotPlusTailReplayEqualsFullReplay(t *testing.T) {
 		a.ingest(t0, e)
 	}
 	tailLen := int64(len(tail) + len(scenario("c-")) - 1) // the second void of "recent" is a duplicate
-	if n := a.st.Pending.Len(); n != 1 {
+	if n := a.pendingVoids(); n != 1 {
 		t.Fatalf("pending voids after the tail = %d, want 1 (the orphan)", n)
 	}
 	// Turnover 90: "later" arrived voided, else it would be 150 and ALLOW.

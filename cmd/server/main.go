@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"os"
@@ -96,12 +97,15 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	db, err := sqlitestore.Open(ctx, cfg.dsn)
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.addr)
 	if err != nil {
-		return err
+		return fmt.Errorf("listen: %w", err)
 	}
-	defer db.Close()
+	defer listener.Close()
+	return serve(ctx, cfg, listener, sqlitestore.Open)
+}
 
+func serve(ctx context.Context, cfg config, listener net.Listener, open func(context.Context, string) (*sqlitestore.Store, error)) error {
 	m := &metrics.Metrics{}
 	m.RegisterRejectCodes(api.RejectCodes())
 	srv := &api.Server{Metrics: m, Now: time.Now, TestMode: cfg.testMode}
@@ -123,11 +127,11 @@ func run() error {
 		MaxHeaderBytes: 16 << 10,
 		IdleTimeout:    120 * time.Second,
 	}
-	// Listen during recovery: /health/live is 200, /health/ready and the API are 503.
+	// Serve before opening SQLite, including any schema/index creation.
 	errc := make(chan error, 1)
 	go func() {
-		slog.Info("listening", "addr", cfg.addr, "testMode", cfg.testMode)
-		errc <- httpSrv.ListenAndServe()
+		slog.Info("listening", "addr", listener.Addr().String(), "testMode", cfg.testMode)
+		errc <- httpSrv.Serve(listener)
 	}()
 	shutdownHTTP := func() {
 		srv.SetReady(false)
@@ -137,6 +141,16 @@ func run() error {
 			slog.Error("http shutdown", "err", err)
 		}
 	}
+
+	db, err := open(ctx, cfg.dsn)
+	if err != nil {
+		shutdownHTTP()
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("open sqlite: %w", err)
+	}
+	defer db.Close()
 
 	type recovered struct {
 		st    *state.State
@@ -157,6 +171,10 @@ func run() error {
 		shutdownHTTP()
 		return nil
 	case rec = <-recc:
+	}
+	if ctx.Err() != nil {
+		shutdownHTTP()
+		return nil
 	}
 	if rec.err != nil {
 		shutdownHTTP()
@@ -192,7 +210,7 @@ func run() error {
 		snapWG.Go(func() { snap.Loop(snapCtx, cfg.snapshotInterval) })
 	}
 
-	srv.State, srv.Ingest = st, w
+	srv.State, srv.Ingest, srv.Projection = st, w, w
 	srv.SetReady(true)
 	slog.Info("ready")
 
@@ -201,18 +219,29 @@ func run() error {
 	case <-ctx.Done():
 	}
 	slog.Info("shutting down")
-	shutdownHTTP()
-	stopSnapshots()
-	snapWG.Wait()
-	w.Close()
-	<-writerDone
-	if cfg.snapshotPath != "" {
-		snap.Take()
-	}
+	finishWriterShutdown(shutdownHTTP, stopSnapshots, snapWG.Wait, w, writerDone, cfg.snapshotPath != "", snap.Take)
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}
 	return err
+}
+
+type shutdownWriter interface {
+	StopRecovery()
+	Close()
+	Ready() bool
+}
+
+func finishWriterShutdown(shutdownHTTP, stopSnapshots, waitSnapshots func(), w shutdownWriter, writerDone <-chan struct{}, snapshotEnabled bool, takeSnapshot func()) {
+	w.StopRecovery()
+	shutdownHTTP()
+	stopSnapshots()
+	waitSnapshots()
+	w.Close()
+	<-writerDone
+	if snapshotEnabled && w.Ready() {
+		takeSnapshot()
+	}
 }
 
 // healthcheck is the container healthcheck (distroless has no curl): it

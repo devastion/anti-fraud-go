@@ -296,3 +296,11 @@ type noLookup struct{}
 func (noLookup) LookupBets(context.Context, []string) (map[string]state.BetRef, error) {
 	return nil, errors.New("voids reference unknown bets")
 }
+
+func (noLookup) LookupPriorVoids(context.Context, []state.BetKey) (map[string]int64, error) {
+	return nil, nil
+}
+
+func (noLookup) StreamTurnoverBets(context.Context, state.TurnoverRange, func(state.TurnoverBet)) error {
+	return nil
+}

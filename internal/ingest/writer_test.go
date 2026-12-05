@@ -19,14 +19,19 @@ import (
 // If block is set, InsertEvents waits until it is closed. If err is set,
 // InsertEvents fails, after committing the events if commitOnErr is set.
 type fakeLog struct {
-	mu          sync.Mutex
-	seq         int64
-	ids         map[string]bool
-	logged      []loggedEvent
-	block       chan struct{}
-	err         error
-	commitOnErr bool
-	lookupErr   error
+	mu            sync.Mutex
+	seq           int64
+	ids           map[string]bool
+	logged        []loggedEvent
+	block         chan struct{}
+	err           error
+	commitOnErr   bool
+	lookupErr     error
+	priorVoidErr  error
+	streamErr     error
+	streamCalled  chan struct{}
+	insertStarted chan struct{}
+	streamBlock   bool
 }
 
 type loggedEvent struct {
@@ -35,6 +40,12 @@ type loggedEvent struct {
 }
 
 func (f *fakeLog) InsertEvents(_ context.Context, events []state.Event) ([]state.Inserted, error) {
+	if f.insertStarted != nil {
+		select {
+		case f.insertStarted <- struct{}{}:
+		default:
+		}
+	}
 	if f.block != nil {
 		<-f.block
 	}
@@ -65,10 +76,36 @@ func (f *fakeLog) LookupBets(context.Context, []string) (map[string]state.BetRef
 	return nil, f.lookupErr
 }
 
-func (f *fakeLog) StreamEvents(_ context.Context, after int64, fn func(int64, *state.Event) error) error {
+func (f *fakeLog) LookupPriorVoids(context.Context, []state.BetKey) (map[string]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return nil, f.priorVoidErr
+}
+
+func (*fakeLog) StreamTurnoverBets(context.Context, state.TurnoverRange, func(state.TurnoverBet)) error {
+	return nil
+}
+
+func (f *fakeLog) StreamEvents(ctx context.Context, after int64, fn func(int64, *state.Event) error) error {
 	f.mu.Lock()
 	logged := slices.Clone(f.logged)
+	err := f.streamErr
+	called := f.streamCalled
+	block := f.streamBlock
 	f.mu.Unlock()
+	if called != nil {
+		select {
+		case called <- struct{}{}:
+		default:
+		}
+	}
+	if block {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
 	for _, l := range logged {
 		if l.seq > after {
 			if err := fn(l.seq, &l.ev); err != nil {
@@ -205,7 +242,7 @@ func TestSubmitAfterCloseFails(t *testing.T) {
 }
 
 func TestFailedFlushThatCommittedIsCaughtUpBeforeTheNextFlush(t *testing.T) {
-	log := &fakeLog{err: errors.New("connection lost after commit"), commitOnErr: true}
+	log := &fakeLog{err: errors.New("connection lost after commit"), commitOnErr: true, streamErr: errors.New("blocked replay")}
 	st := state.New()
 	w := startWriterWithState(t, log, st, Config{})
 	ctx := context.Background()
@@ -218,7 +255,9 @@ func TestFailedFlushThatCommittedIsCaughtUpBeforeTheNextFlush(t *testing.T) {
 
 	log.mu.Lock()
 	log.err = nil
+	log.streamErr = nil
 	log.mu.Unlock()
+	waitReady(t, w)
 	// The client retries a and b and sends c: a and b are duplicates now, but
 	// the catch-up applies them before c.
 	res, err := w.Submit(ctx, bets("a", "b", "c"), 1)
@@ -308,11 +347,26 @@ func TestReplayIsIndependentOfChunkSize(t *testing.T) {
 	}
 }
 
+func TestFailedPriorVoidLookupDoesNotApplyCommittedBatch(t *testing.T) {
+	lookupErr := errors.New("prior void lookup failed")
+	log := &fakeLog{priorVoidErr: lookupErr, streamErr: errors.New("blocked replay")}
+	st := state.New()
+	w := startWriterWithState(t, log, st, Config{})
+	ctx := t.Context()
+	events := append([]state.Event{{EventID: "login", PlayerID: "p1", Type: state.EventLogin, OccurredAt: 1}}, bets("bet")...)
+	if _, err := w.Submit(ctx, events, 1); !errors.Is(err, lookupErr) {
+		t.Fatalf("submit error = %v, want %v", err, lookupErr)
+	}
+	if players, _, _ := st.Counts(); players != 0 {
+		t.Fatalf("applied %d players despite the failed pre-apply lookup", players)
+	}
+}
+
 // A void whose bet lookup keeps failing must not be applied as unmatched:
 // the flush fails and the catch-up applies the committed rows later, so live
 // state stays equal to a replay.
 func TestFailedBetLookupIsLeftToCatchUp(t *testing.T) {
-	log := &fakeLog{lookupErr: errors.New("db down")}
+	log := &fakeLog{lookupErr: errors.New("db down"), streamErr: errors.New("blocked replay")}
 	st := state.New()
 	w := startWriterWithState(t, log, st, Config{})
 	ctx := context.Background()
@@ -327,11 +381,245 @@ func TestFailedBetLookupIsLeftToCatchUp(t *testing.T) {
 
 	log.mu.Lock()
 	log.lookupErr = nil
+	log.streamErr = nil
 	log.mu.Unlock()
+	waitReady(t, w)
 	if _, err := w.Submit(ctx, bets("b2"), 1); err != nil {
 		t.Fatal(err)
 	}
 	if seq := st.Watermark().Seq; seq != 2 || st.Pending.Len() != 1 {
 		t.Fatalf("watermark = %d, pending = %d; want 2 and 1", seq, st.Pending.Len())
+	}
+}
+
+func waitReady(t *testing.T, w *Writer) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !w.Ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("writer did not recover")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestAutonomousRecoveryRetriesFailure(t *testing.T) {
+	log := &fakeLog{err: errors.New("ambiguous"), commitOnErr: true, streamErr: errors.New("offline"), streamCalled: make(chan struct{}, 10)}
+	st := state.New()
+	w := startWriterWithState(t, log, st, Config{})
+	if _, err := w.Submit(context.Background(), bets("a"), 1); err == nil {
+		t.Fatal("expected insert failure")
+	}
+	select {
+	case <-log.streamCalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no autonomous retry")
+	}
+	if w.Ready() {
+		t.Fatal("ready after failed catch-up")
+	}
+	if _, err := w.Submit(context.Background(), bets("b"), 1); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("submit: %v", err)
+	}
+	log.mu.Lock()
+	log.streamErr = nil
+	log.err = nil
+	log.mu.Unlock()
+	waitReady(t, w)
+	if st.Watermark().Seq != 1 {
+		t.Fatalf("watermark = %v", st.Watermark())
+	}
+}
+
+func TestProjectionGateDrainsAdmittedReadersBeforeInsert(t *testing.T) {
+	log := &fakeLog{insertStarted: make(chan struct{}, 1)}
+	w := startWriter(t, log, Config{FlushEvents: 1})
+	if !w.AcquireRead(context.Background()) {
+		t.Fatal("reader not admitted")
+	}
+	done := make(chan error, 1)
+	go func() { _, err := w.Submit(context.Background(), bets("a"), 1); done <- err }()
+	select {
+	case <-log.insertStarted:
+		w.ReleaseRead()
+		t.Fatal("insert before reader drained")
+	case <-time.After(50 * time.Millisecond):
+	}
+	w.ReleaseRead()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHealthyFlushAdmitsIngestAndBlocksReads(t *testing.T) {
+	log := &fakeLog{block: make(chan struct{}), insertStarted: make(chan struct{}, 2)}
+	w := startWriter(t, log, Config{FlushEvents: 1})
+	first := make(chan error, 1)
+	go func() { _, err := w.Submit(context.Background(), bets("a"), 1); first <- err }()
+	<-log.insertStarted
+	if !w.Ready() {
+		close(log.block)
+		t.Fatal("healthy insert made writer unready")
+	}
+	read := make(chan bool, 1)
+	go func() {
+		ok := w.AcquireRead(context.Background())
+		if ok {
+			w.ReleaseRead()
+		}
+		read <- ok
+	}()
+	second := make(chan error, 1)
+	go func() { _, err := w.Submit(context.Background(), bets("b"), 1); second <- err }()
+	deadline := time.Now().Add(time.Second)
+	for w.QueueDepth() != 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if w.QueueDepth() != 2 {
+		close(log.block)
+		t.Fatal("second submit not admitted")
+	}
+	select {
+	case <-read:
+		close(log.block)
+		t.Fatal("reader did not wait for insert")
+	default:
+	}
+	close(log.block)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	if !<-read {
+		t.Fatal("reader rejected after success")
+	}
+}
+
+func TestCloseCancelsBlockedAutonomousRetry(t *testing.T) {
+	log := &fakeLog{ids: map[string]bool{}, err: errors.New("ambiguous"), commitOnErr: true, streamBlock: true, streamCalled: make(chan struct{}, 1)}
+	w := New(log, state.New(), nil, Config{FlushEvents: 1})
+	done := make(chan struct{})
+	go func() { w.Run(); close(done) }()
+	if _, err := w.Submit(context.Background(), bets("a"), 1); err == nil {
+		t.Fatal("expected failure")
+	}
+	select {
+	case <-log.streamCalled:
+	case <-time.After(3 * time.Second):
+		w.Close()
+		t.Fatal("retry did not start")
+	}
+	w.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("close did not cancel retry")
+	}
+}
+
+func TestWaitingReaderRejectedAfterInsertFailure(t *testing.T) {
+	log := &fakeLog{block: make(chan struct{}), insertStarted: make(chan struct{}, 1), err: errors.New("ambiguous"), commitOnErr: true, streamBlock: true}
+	w := startWriter(t, log, Config{FlushEvents: 1})
+	result := make(chan error, 1)
+	go func() { _, err := w.Submit(context.Background(), bets("a"), 1); result <- err }()
+	<-log.insertStarted
+	read := make(chan bool, 1)
+	go func() {
+		ok := w.AcquireRead(context.Background())
+		if ok {
+			w.ReleaseRead()
+		}
+		read <- ok
+	}()
+	close(log.block)
+	if err := <-result; err == nil {
+		t.Fatal("expected insert failure")
+	}
+	if <-read {
+		t.Fatal("reader admitted after failed insert")
+	}
+}
+
+func TestFirstLookupFailureTriggersRecovery(t *testing.T) {
+	log := &fakeLog{lookupErr: errors.New("lookup failed"), streamBlock: true, streamCalled: make(chan struct{}, 1)}
+	w := startWriter(t, log, Config{FlushEvents: 1})
+	result := make(chan error, 1)
+	go func() {
+		_, err := w.Submit(context.Background(), []state.Event{{EventID: "v", PlayerID: "p1", Type: state.EventBetVoided, VoidedEventID: "b", OccurredAt: 1}}, 1)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("expected lookup failure")
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("lookup failure did not return promptly")
+	}
+	if w.Ready() {
+		t.Fatal("writer ready after failed lookup")
+	}
+	select {
+	case <-log.streamCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("catch-up did not start")
+	}
+}
+
+func TestReadWaitRespondsToCancellation(t *testing.T) {
+	log := &fakeLog{block: make(chan struct{}), insertStarted: make(chan struct{}, 1)}
+	w := startWriter(t, log, Config{FlushEvents: 1})
+	done := make(chan error, 1)
+	go func() { _, err := w.Submit(context.Background(), bets("a"), 1); done <- err }()
+	<-log.insertStarted
+	ctx, cancel := context.WithCancel(context.Background())
+	read := make(chan bool, 1)
+	go func() { read <- w.AcquireRead(ctx) }()
+	cancel()
+	select {
+	case ok := <-read:
+		if ok {
+			w.ReleaseRead()
+			close(log.block)
+			t.Fatal("admitted canceled read")
+		}
+	case <-time.After(time.Second):
+		close(log.block)
+		t.Fatal("read ignored cancellation")
+	}
+	close(log.block)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStopRecoveryUnblocksSnapshotPauseWithoutClosingQueue(t *testing.T) {
+	log := &fakeLog{err: errors.New("ambiguous"), commitOnErr: true, streamBlock: true, streamCalled: make(chan struct{}, 1)}
+	w := startWriter(t, log, Config{FlushEvents: 1})
+	if _, err := w.Submit(context.Background(), bets("a"), 1); err == nil {
+		t.Fatal("expected failure")
+	}
+	select {
+	case <-log.streamCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry did not start")
+	}
+	paused := make(chan error, 1)
+	go func() {
+		paused <- w.Pause(func() error { t.Error("snapshot ran against unavailable projection"); return nil })
+	}()
+	w.StopRecovery()
+	select {
+	case err := <-paused:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("pause: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("snapshot pause blocked")
+	}
+	if w.Ready() {
+		t.Fatal("failed projection became ready")
 	}
 }

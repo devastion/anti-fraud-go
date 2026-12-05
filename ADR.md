@@ -10,7 +10,7 @@ These records consolidate decisions and assumptions from the earlier specificati
 
 ## ADR 2: SQLite as durable log and deduplication authority
 
-**Decision.** Use file-backed SQLite, WAL and FULL synchronous writes, with a single group-commit writer. Deduplicate both event IDs and multiple voids of the same bet in the database; commit and apply before acknowledging. Do not migrate historical PostgreSQL events or reuse its snapshots.
+**Decision.** Use file-backed SQLite, WAL and FULL synchronous writes, with a single group-commit writer. Deduplicate event IDs and multiple voids of the same bet by the same player in the database; commit and apply before acknowledging. Do not migrate historical PostgreSQL events or reuse its snapshots.
 
 **Consequences.** A retry after an uncertain response is safe with respect to duplicate insertion. A failed post-commit void lookup leaves committed rows for catch-up rather than applying a different projection. Catch-up follows the current watermark; the earlier implementation notes identify a potential gap if a failed operation commits only after catch-up has already passed it. This scenario has not been independently verified here. Keep the SQLite database and its WAL/shared-memory files on persistent storage.
 
@@ -18,7 +18,7 @@ These records consolidate decisions and assumptions from the earlier specificati
 
 **Decision.** Stream the log in sequence order to rebuild the projection; use a versioned binary snapshot only as an optimization. Validate its checksum and watermark identity against the log, falling back to full replay when it is invalid or incompatible. Pause the writer during encoding, not during the subsequent sync and rename.
 
-**Consequences.** Snapshot encoding can delay ingestion while decisions continue reading. Prune relative to the maximum applied occurrence time minus five minutes, not receive time, to avoid a wall-clock-dependent replay; inactive state may retain stale entries. Snapshot version 4 includes the watermark occurrence time, the player associated with a pending void, and the second-highest max timestamp. Changes to persisted layout require coordinated encoder/decoder and version changes, with round-trip and replay coverage. A log epoch would be a stronger identity than the present watermark comparison but is not implemented.
+**Consequences.** Snapshot encoding can delay ingestion while decisions continue reading. Prune relative to the maximum applied occurrence time minus five minutes, not receive time, to avoid a wall-clock-dependent replay; inactive state may retain stale entries. Snapshot version 6 includes the watermark occurrence time, pending void candidates by player, the second-highest max timestamp, and approval times by payment method. Changes to persisted layout require coordinated encoder/decoder and version changes, with round-trip and replay coverage. A log epoch would be a stronger identity than the present watermark comparison but is not implemented.
 
 ## ADR 4: Strict input, integer money, explicit clock
 
@@ -30,7 +30,7 @@ These records consolidate decisions and assumptions from the earlier specificati
 
 **Decision.** R1 uses the player and, independently, the device supplied in the decision; R4 also uses that device. R2 requires an approved deposit, counts bets rather than wins, and excludes voids. R3's three components need not arrive in order; a device's earliest seen event determines whether it was new on login. R5 treats an unknown player or unapproved method as new. Return every fired reason with the strictest outcome.
 
-**Consequences.** A void arriving before a bet is pending for its player; known cross-player references do not alter the other player's bet. Older bets can require a database lookup on ingestion or replay, never on a decision. A 64-bit bet hash admits collisions. Saturating turnover prevents overflow but sacrifices exactness after saturation. Retaining only two maximum timestamps helps prevent one future event masking a valid earlier timestamp, but not every possible future-event sequence.
+**Consequences.** A void arriving before a bet is resolved for its player, including through the log after pending state expires; cross-player references do not alter the other player's bet. Older bets and backdated deposits can require database lookups during ingestion or replay, never on a decision. R2 retains exact wide turnover internally. Retaining only two maximum timestamps helps prevent one future event masking a valid earlier timestamp for other rules, but not every possible future-event sequence.
 
 ## ADR 6: Performance targets and historical evidence
 
@@ -39,6 +39,14 @@ These records consolidate decisions and assumptions from the earlier specificati
 **Historical record, not SQLite validation.** The previous PostgreSQL implementation log reports a 10-minute run on an Apple M5 with 1 million players and 10 million preloaded events: 2,987 unique events/s, 500 decisions/s, decision p95/p99 1.02/2.00 ms, zero reported failed requests and zero reported lost events, with 34 dropped iterations and sampled app RSS peak 1,032 MiB. It also reports a 7.1 s full replay and a roughly 105 ms snapshot writer pause. The prior README describes a different PostgreSQL run. These figures are retained as historical claims, not independently reproduced and not evidence for the SQLite implementation. Full-scale SQLite seed, replay, memory and load measurements remain open.
 
 A previous host microbenchmark record reports median decision evaluation 23.3 ns/op and apply 171.5 ns/event over ten runs after an architecture refactor; the earlier baseline was a single run, so the difference was not attributed to the refactor. These are historical measurements, not current guarantees.
+
+## ADR 8: Player-scoped voids and projection recovery
+
+**Decision.** Deduplicate voids by player and referenced bet, rather than by bet alone, so another player's void cannot prevent the owner's void. Pending voids retain candidates for each player until the bet arrives or the existing retention limit expires. The SQLite index is replaced transactionally without rewriting event rows. Snapshot version 6 records pending candidates and the earliest approval time per payment method; older snapshots are discarded and the event log is replayed.
+
+**Recovery.** Decisions wait for a normal commit and application to finish. If an insert has an uncertain outcome or post-commit application fails, readiness and the event and decision APIs fail closed while the writer retries catch-up independently of new traffic. Liveness remains available.
+
+**Rollout and limitations.** Previously rejected voids are absent from the log and must be resubmitted. Once different players have stored voids for the same bet, the previous binary cannot recreate its global unique index; reverting the binary alone is not a supported rollback. Preserve the database and reconcile post-upgrade events before any separately approved restoration. R2 and R5 evaluate activity against decision time. R2 keeps a compacted turnover prefix and a timestamped tail; withdrawals before the inclusive projection frontier return 503 `AS_OF_UNAVAILABLE` instead of an inexact decision. A backdated deposit may require sequence-bounded reconstruction from SQLite, and repeated scans can delay decisions while the writer holds the projection gate. Full-scale replay, migration and workload performance remain unverified.
 
 ## ADR 7: Local DBHub reads the Compose SQLite volume
 

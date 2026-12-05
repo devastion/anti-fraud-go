@@ -48,9 +48,20 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if !strings.EqualFold(mode, "wal") {
 		return fail(fmt.Errorf("sqlite WAL unavailable: %s", mode))
 	}
-	schema := `CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, player_id TEXT NOT NULL, type INTEGER NOT NULL, occurred_at INTEGER NOT NULL, amount_e4 INTEGER, amount_eur_e4 INTEGER, currency TEXT, device_id TEXT, ip TEXT, payment_method_id TEXT, voided_event_id TEXT); CREATE UNIQUE INDEX IF NOT EXISTS events_one_void_per_bet ON events(voided_event_id) WHERE type = ` + strconv.Itoa(int(state.EventBetVoided))
-	if _, err = db.ExecContext(ctx, schema); err != nil {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fail(fmt.Errorf("sqlite schema begin: %w", err))
+	}
+	defer tx.Rollback()
+	schema := `CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, player_id TEXT NOT NULL, type INTEGER NOT NULL, occurred_at INTEGER NOT NULL, amount_e4 INTEGER, amount_eur_e4 INTEGER, currency TEXT, device_id TEXT, ip TEXT, payment_method_id TEXT, voided_event_id TEXT);
+	CREATE UNIQUE INDEX IF NOT EXISTS events_one_void_per_player_bet ON events(player_id, voided_event_id) WHERE type = ` + strconv.Itoa(int(state.EventBetVoided)) + `;
+	CREATE INDEX IF NOT EXISTS events_turnover_bets ON events(player_id, occurred_at) WHERE type = ` + strconv.Itoa(int(state.EventBet)) + `;
+	DROP INDEX IF EXISTS events_one_void_per_bet;`
+	if _, err = tx.ExecContext(ctx, schema); err != nil {
 		return fail(fmt.Errorf("sqlite schema: %w", err))
+	}
+	if err = tx.Commit(); err != nil {
+		return fail(fmt.Errorf("sqlite schema commit: %w", err))
 	}
 	return &Store{db: db}, nil
 }
@@ -130,6 +141,79 @@ func (s *Store) LookupBets(ctx context.Context, ids []string) (map[string]state.
 	}
 	return out, nil
 }
+
+// LookupPriorVoids finds earlier owner voids, including candidates no longer
+// pending in memory. The partial (player_id, voided_event_id) index serves
+// these point lookups; the literal type predicate matches that index.
+func (s *Store) LookupPriorVoids(ctx context.Context, bets []state.BetKey) (map[string]int64, error) {
+	const chunkSize = 300 // fewer than 999 bind parameters per query
+	var out map[string]int64
+	for start := 0; start < len(bets); start += chunkSize {
+		end := min(start+chunkSize, len(bets))
+		if err := s.lookupPriorVoids(ctx, bets[start:end], &out); err != nil {
+			return nil, fmt.Errorf("lookup prior voids: %w", err)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) lookupPriorVoids(ctx context.Context, bets []state.BetKey, out *map[string]int64) error {
+	args := make([]any, 0, 3*len(bets))
+	for _, bet := range bets {
+		args = append(args, bet.PlayerID, bet.EventID, bet.Seq)
+	}
+	values := strings.TrimSuffix(strings.Repeat("(?,?,?),", len(bets)), ",")
+	query := `WITH bets(player_id,bet_id,seq) AS (VALUES ` + values + `)
+		SELECT b.bet_id,v.occurred_at FROM bets b CROSS JOIN events v
+		WHERE v.player_id=b.player_id AND v.voided_event_id=b.bet_id AND v.seq<b.seq AND v.type=` +
+		strconv.Itoa(int(state.EventBetVoided))
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var t int64
+		if err := rows.Scan(&id, &t); err != nil {
+			return err
+		}
+		if *out == nil {
+			*out = make(map[string]int64)
+		}
+		(*out)[id] = t
+	}
+	return rows.Err()
+}
+
+// StreamTurnoverBets rebuilds the compacted interval of one late deposit.
+// Both bets and owner voids are limited to the prefix before that deposit.
+func (s *Store) StreamTurnoverBets(ctx context.Context, r state.TurnoverRange, visit func(state.TurnoverBet)) error {
+	query := `SELECT b.occurred_at, b.amount_eur_e4, v.occurred_at
+		FROM events b LEFT JOIN events v ON v.player_id=b.player_id AND v.voided_event_id=b.event_id
+		AND v.seq<? AND v.type=` + strconv.Itoa(int(state.EventBetVoided)) + `
+		WHERE b.player_id=? AND b.occurred_at>=? AND b.occurred_at<? AND b.seq<? AND b.type=` +
+		strconv.Itoa(int(state.EventBet)) + ` ORDER BY b.occurred_at,b.seq`
+	rows, err := s.db.QueryContext(ctx, query, r.BeforeSeq, r.PlayerID, r.From, r.Before, r.BeforeSeq)
+	if err != nil {
+		return fmt.Errorf("rebuild compacted turnover: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var bet state.TurnoverBet
+		var voidT sql.NullInt64
+		if err := rows.Scan(&bet.T, &bet.AmountEUR, &voidT); err != nil {
+			return fmt.Errorf("scan compacted bet: %w", err)
+		}
+		bet.VoidT, bet.Voided = voidT.Int64, voidT.Valid
+		visit(bet)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read compacted turnover: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) StreamEvents(ctx context.Context, after int64, fn func(int64, *state.Event) error) error {
 	rows, err := s.db.QueryContext(ctx, `SELECT seq,event_id,player_id,type,occurred_at,amount_e4,amount_eur_e4,currency,device_id,ip,payment_method_id,voided_event_id FROM events WHERE seq>? ORDER BY seq`, after)
 	if err != nil {

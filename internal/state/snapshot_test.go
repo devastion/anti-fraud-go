@@ -124,6 +124,9 @@ func TestReadSnapshotRejectsDamage(t *testing.T) {
 	version[len(snapshotMagic)] = SnapshotVersion + 1
 	v1 := bytes.Clone(good)
 	v1[len(snapshotMagic)] = 1
+	legacyV6 := bytes.Clone(good)
+	legacyV6[len(snapshotMagic)+4] = 3
+	legacyV6 = withCRC(legacyV6)
 	trailing := withCRC(append(bytes.Clone(good[:len(good)-4]), 7, 0, 0, 0, 0)) // one extra byte
 	truncated := withCRC(append(bytes.Clone(good[:len(good)/2]), 0, 0, 0, 0))
 
@@ -133,6 +136,7 @@ func TestReadSnapshotRejectsDamage(t *testing.T) {
 		"checksum":   flipped,
 		"version":    version,
 		"version 1":  v1,
+		"prior v6":   legacyV6,
 		"trailing":   trailing,
 		"truncated":  truncated,
 		"tiny":       good[:10],
@@ -196,8 +200,8 @@ func TestPruningFollowsTheLogClock(t *testing.T) {
 	events := []Event{
 		ev("d1", EventDepositDeclined, now-21*minute),
 		ev("b1", EventBet, now-12*minute),
-		// The clock is now; pruneNow = now - 5m. The decline (16m before
-		// pruneNow) and the bet (7m before) are pruned on the next append.
+		// The clock is now; pruneNow = now - 5m. The 21m-old decline
+		// and the bet below the R2 frontier are no longer retained.
 		ev("d2", EventDepositDeclined, now),
 		ev("b2", EventBet, now),
 		// An older, late event does not move the clock back.
@@ -218,10 +222,12 @@ func crcOf(b []byte) uint32 { return crc32.Checksum(b, castagnoli) }
 
 // hugeCount is a valid header followed by a shard claiming 2^40 methods.
 func hugeCount() []byte {
-	b := append([]byte(snapshotMagic), 1, 0, 0, 0)
-	b = binary.AppendVarint(b, 0)
-	b = appendString(b, "")
-	b = binary.AppendVarint(b, 0)
+	b := binary.LittleEndian.AppendUint32([]byte(snapshotMagic), SnapshotVersion)
+	b = append(b, snapshotR2Layout)
+	b = binary.AppendVarint(b, 0) // seq
+	b = appendString(b, "")       // event ID
+	b = binary.AppendVarint(b, 0) // occurredAt
+	b = binary.AppendVarint(b, 0) // clock
 	b = binary.AppendUvarint(b, 1<<40)
 	return binary.LittleEndian.AppendUint32(b, crcOf(b))
 }
@@ -238,5 +244,18 @@ func TestTrimChangesNoState(t *testing.T) {
 	defer v.Release()
 	if cap(v.P.Devices) != len(v.P.Devices) || cap(v.D.Players) != len(v.D.Players) {
 		t.Fatal("slices were not trimmed")
+	}
+}
+
+func TestLegacySnapshotRequiresReplay(t *testing.T) {
+	for _, version := range []uint32{4, 5} {
+		s := New()
+		s.Pending.Add("bet", "player", 123)
+		data := encode(t, s)
+		binary.LittleEndian.PutUint32(data[len(snapshotMagic):], version)
+		binary.LittleEndian.PutUint32(data[len(data)-4:], crc32.Checksum(data[:len(data)-4], castagnoli))
+		if _, err := ReadSnapshot(data); !errors.Is(err, ErrBadSnapshot) {
+			t.Fatalf("version %d: got %v, want ErrBadSnapshot for replay", version, err)
+		}
 	}
 }

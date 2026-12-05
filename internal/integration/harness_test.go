@@ -72,7 +72,7 @@ func newAppOn(t *testing.T, dsn string) *app {
 		w.Run()
 		close(done)
 	}()
-	s := &api.Server{State: st, Ingest: w, Metrics: m, Now: time.Now, TestMode: true}
+	s := &api.Server{State: st, Ingest: w, Projection: w, Metrics: m, Now: time.Now, TestMode: true}
 	s.SetReady(true)
 	hs := httptest.NewServer(s.Handler())
 	t.Cleanup(func() {

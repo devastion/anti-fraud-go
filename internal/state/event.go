@@ -94,8 +94,8 @@ type Event struct {
 	VoidedEventID   string
 }
 
-// HashID is the 64-bit FNV-1a hash used to key bets in Player.RecentBets.
-// It is stable across processes, so it is safe to persist in snapshots.
+// HashID is the 64-bit FNV-1a hash used to shard entity IDs.
+// It is stable across processes so shard indexes are deterministic.
 func HashID(s string) uint64 {
 	const (
 		offset = 14695981039346656037

@@ -20,6 +20,7 @@ const (
 	CodeOverloaded       Code = "OVERLOADED"
 	CodeInternal         Code = "INTERNAL_ERROR"
 	CodeNotReady         Code = "NOT_READY"
+	CodeAsOfUnavailable  Code = "AS_OF_UNAVAILABLE"
 )
 
 // Field-level error codes, reported in Error.Details under VALIDATION_FAILED.
@@ -37,7 +38,7 @@ const (
 // AllCodes lists every error code the API can return.
 var AllCodes = []Code{
 	CodeValidationFailed, CodeInvalidJSON, CodeEmptyBatch, CodeBatchTooLarge,
-	CodePayloadTooLarge, CodeOverloaded, CodeInternal, CodeNotReady,
+	CodePayloadTooLarge, CodeOverloaded, CodeInternal, CodeNotReady, CodeAsOfUnavailable,
 	CodeMissingField, CodeInvalidField, CodeUnknownEventType, CodeUnknownAction,
 	CodeInvalidTimestamp, CodeEventInFuture, CodeInvalidAmount, CodeUnsupportedCurrency,
 }
@@ -96,6 +97,11 @@ func ErrOverloaded() *Error {
 
 func errNotReady() *Error {
 	return newError(http.StatusServiceUnavailable, CodeNotReady, "state is being rebuilt from the event log, retry later")
+}
+
+func errAsOfUnavailable() *Error {
+	return newError(http.StatusServiceUnavailable, CodeAsOfUnavailable,
+		"decision time is before the withdrawal projection frontier")
 }
 
 func errInternal() *Error {

@@ -1,6 +1,10 @@
 package state
 
-import "sync"
+import (
+	"math"
+	"sync"
+	"sync/atomic"
+)
 
 // ShardCount is the number of shards for players, devices and payment methods.
 // An interned index encodes its shard in the low 8 bits and its position
@@ -90,6 +94,9 @@ type State struct {
 	// Pending is touched only by the writer goroutine.
 	Pending *PendingVoids
 
+	// Published after apply, derived from the snapshot clock on restore.
+	exactFrom atomic.Int64
+
 	// Writer-only bookkeeping, persisted in snapshots.
 	clock        int64     // latest applied occurredAt (unix ms)
 	mark         Watermark // last applied event
@@ -98,12 +105,14 @@ type State struct {
 
 // New returns an empty state.
 func New() *State {
-	return &State{
+	s := &State{
 		players: newTable[Player](),
 		devices: newTable[Device](),
 		methods: newTable[struct{}](),
 		Pending: NewPendingVoids(),
 	}
+	s.exactFrom.Store(math.MinInt64)
+	return s
 }
 
 // Counts returns the number of interned players, devices and payment methods.
@@ -169,6 +178,8 @@ func (v *View) Release() {
 func (s *State) Trim() {
 	trimTable(s.players, func(p *Player) {
 		p.RecentBets = trimmed(p.RecentBets)
+		p.deposits.items = trimmed(p.deposits.items)
+		p.debits = trimmed(p.debits)
 		p.Declines = trimmed(p.Declines)
 		p.Devices = trimmed(p.Devices)
 		p.ApprovedPMs = trimmed(p.ApprovedPMs)

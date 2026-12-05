@@ -24,11 +24,21 @@ type Submitter interface {
 	Submit(ctx context.Context, events []state.Event, now int64) (ingest.Result, error)
 }
 
+// ProjectionGate coordinates decisions with writer recovery.
+type ProjectionGate interface {
+	Ready() bool
+	AcquireRead(context.Context) bool
+	ReleaseRead()
+}
+
 // Server serves the HTTP API.
 type Server struct {
-	State   *state.State
-	Ingest  Submitter
-	Metrics *metrics.Metrics
+	State  *state.State
+	Ingest Submitter
+	// Projection is the fallback for submitters that do not expose a gate.
+	// A writer's own gate always takes precedence.
+	Projection ProjectionGate
+	Metrics    *metrics.Metrics
 	// Now is the server clock.
 	Now func() time.Time
 	// TestMode lets the X-Test-Now header (RFC 3339) override Now.
@@ -40,13 +50,27 @@ type Server struct {
 
 // SetReady sets the /health/ready status. The first SetReady(true) also
 // starts serving /events and /decisions, which return 503 NOT_READY until
-// then; State and Ingest must be set before it. SetReady(false), on shutdown,
-// only fails the readiness check: in-flight connections are still served.
+// then. Set State, Ingest and any fallback Projection before publishing them.
+// SetReady(false), on shutdown, only fails the readiness check: in-flight
+// connections are still served.
 func (s *Server) SetReady(ready bool) {
 	if ready {
 		s.serving.Store(true)
 	}
 	s.ready.Store(ready)
+}
+
+// projectionGate is read only after the readiness/serving publication.
+func (s *Server) projectionGate() ProjectionGate {
+	if gate, ok := s.Ingest.(ProjectionGate); ok {
+		return gate
+	}
+	return s.Projection
+}
+
+func (s *Server) projectionReady() bool {
+	gate := s.projectionGate()
+	return gate == nil || gate.Ready()
 }
 
 // Handler returns the API routes.
@@ -58,7 +82,7 @@ func (s *Server) Handler() *http.ServeMux {
 		writeJSON(w, http.StatusOK, []byte(`{"status":"ok"}`))
 	})
 	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, _ *http.Request) {
-		if !s.ready.Load() {
+		if !s.ready.Load() || !s.projectionReady() {
 			writeJSON(w, http.StatusServiceUnavailable, []byte(`{"status":"not_ready"}`))
 			return
 		}
@@ -73,29 +97,32 @@ func (s *Server) Handler() *http.ServeMux {
 	return mux
 }
 
-// now returns the request's clock: X-Test-Now in test mode, else the server clock.
-func (s *Server) now(r *http.Request) (time.Time, *Error) {
+// testNow parses the explicit override without sampling the default clock.
+func (s *Server) testNow(r *http.Request) (time.Time, bool, *Error) {
 	if s.TestMode {
 		if h := r.Header.Get(TestNowHeader); h != "" {
 			t, err := time.Parse(time.RFC3339Nano, h)
 			if err != nil {
-				return time.Time{}, errValidation([]Detail{{Field: TestNowHeader, Code: CodeInvalidTimestamp}})
+				return time.Time{}, false, errValidation([]Detail{{Field: TestNowHeader, Code: CodeInvalidTimestamp}})
 			}
-			return t, nil
+			return t, true, nil
 		}
 	}
-	return s.Now(), nil
+	return time.Time{}, false, nil
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	if !s.serving.Load() {
+	if !s.serving.Load() || !s.projectionReady() {
 		s.writeError(w, errNotReady())
 		return
 	}
-	now, e := s.now(r)
+	now, override, e := s.testNow(r)
 	if e != nil {
 		s.writeError(w, e)
 		return
+	}
+	if !override {
+		now = s.Now()
 	}
 	body, e := ReadBody(r.Body)
 	if e != nil {
@@ -109,11 +136,18 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.Ingest.Submit(r.Context(), events, now.UnixMilli())
 	switch {
+	case errors.Is(err, ingest.ErrNotReady):
+		s.writeError(w, errNotReady())
+		return
 	case errors.Is(err, ingest.ErrOverloaded), errors.Is(err, ingest.ErrClosed):
 		s.writeError(w, ErrOverloaded())
 		return
 	case errors.Is(err, context.Canceled):
-		return // client went away; the events are still processed
+		if r.Context().Err() != nil {
+			return
+		}
+		s.writeError(w, errNotReady())
+		return
 	case err != nil:
 		s.writeError(w, errInternal())
 		return
@@ -134,7 +168,12 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, errNotReady())
 		return
 	}
-	now, e := s.now(r)
+	gate := s.projectionGate()
+	if gate != nil && !gate.Ready() {
+		s.writeError(w, errNotReady())
+		return
+	}
+	now, override, e := s.testNow(r)
 	if e != nil {
 		s.writeError(w, e)
 		return
@@ -150,13 +189,38 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if gate != nil {
+		if !gate.AcquireRead(r.Context()) {
+			if r.Context().Err() != nil {
+				return
+			}
+			s.writeError(w, errNotReady())
+			return
+		}
+	}
+	// The default clock and the state must describe the same admitted read.
+	// In particular, a flush may have advanced the projection while we waited.
+	if !override {
+		now = s.Now()
+	}
+	decisionTime := now.UnixMilli()
+	if req.Action == rules.Withdrawal && !s.State.WithdrawalTimeExact(decisionTime) {
+		if gate != nil {
+			gate.ReleaseRead()
+		}
+		s.writeError(w, errAsOfUnavailable())
+		return
+	}
 	v := s.State.Acquire(req.PlayerID, req.DeviceID, req.PaymentMethodID)
 	dec := rules.Evaluate(rules.Request{
 		Action:             req.Action,
 		PaymentMethod:      v.PM,
 		PaymentMethodKnown: v.PMKnown,
-	}, v.P, v.D, now.UnixMilli())
+	}, v.P, v.D, decisionTime)
 	v.Release()
+	if gate != nil {
+		gate.ReleaseRead()
+	}
 	s.Metrics.Decisions.Add(1)
 
 	bp := respPool.Get().(*[]byte)

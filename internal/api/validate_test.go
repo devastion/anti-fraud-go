@@ -573,6 +573,7 @@ func TestEveryErrorCodeIsProduced(t *testing.T) {
 	record(ErrOverloaded())
 	record(errInternal())
 	record(errNotReady())
+	record(errAsOfUnavailable())
 
 	for _, code := range AllCodes {
 		if !seen[code] {

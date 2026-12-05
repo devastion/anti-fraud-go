@@ -16,19 +16,22 @@ import (
 
 // Snapshot file layout (all integers are varints unless noted):
 //
-//	magic "AFGOSNAP" | version uint32 LE
+//	magic "AFGOSNAP" | version uint32 LE | R2 layout marker
 //	watermark seq | watermark eventId | watermark occurredAt | clock
 //	methods: 256 x (count, count x id)
 //	devices: 256 x (count, count x device)
 //	players: 256 x (count, count x player)
-//	pending voids: count, count x (betId, playerId, t), sorted by betId
+//	pending voids: count, count x (betId, playerId, t), sorted by betId and playerId
 //	CRC-32C uint32 LE of everything before it
 //
 // Entities are written in index order, so a restored state assigns every ID
 // the same index. Encoding is canonical: equal states give equal bytes.
 const (
 	snapshotMagic   = "AFGOSNAP"
-	SnapshotVersion = 4
+	SnapshotVersion = 6
+	// Earlier version 6 layouts can contain duplicate deposit timestamps.
+	// Rebuild them from the log rather than loading them as a unique heap.
+	snapshotR2Layout = byte(5)
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -47,6 +50,7 @@ func (s *State) WriteSnapshot(w io.Writer) error {
 
 	buf = append(buf, snapshotMagic...)
 	buf = binary.LittleEndian.AppendUint32(buf, SnapshotVersion)
+	buf = append(buf, snapshotR2Layout)
 	buf = binary.AppendVarint(buf, s.mark.Seq)
 	buf = appendString(buf, s.mark.EventID)
 	buf = binary.AppendVarint(buf, s.mark.OccurredAt)
@@ -67,12 +71,14 @@ func (s *State) WriteSnapshot(w io.Writer) error {
 	}
 
 	ids := slices.Sorted(maps.Keys(s.Pending.m))
-	buf = binary.AppendUvarint(buf, uint64(len(ids)))
+	buf = binary.AppendUvarint(buf, uint64(s.Pending.Len()))
 	for _, id := range ids {
-		v := s.Pending.m[id]
-		buf = appendString(buf, id)
-		buf = appendString(buf, v.player)
-		buf = binary.AppendVarint(buf, v.t)
+		for _, player := range slices.Sorted(maps.Keys(s.Pending.m[id])) {
+			v := s.Pending.m[id][player]
+			buf = appendString(buf, id)
+			buf = appendString(buf, player)
+			buf = binary.AppendVarint(buf, v.t)
+		}
 	}
 	if _, err = flushBuf(out, buf); err != nil {
 		return err
@@ -134,12 +140,15 @@ func appendDeclines(b []byte, ds []Decline) []byte {
 // ReadSnapshot decodes a snapshot written by WriteSnapshot into a new state.
 // It verifies the checksum and version before decoding anything.
 func ReadSnapshot(data []byte) (*State, error) {
-	hdr := len(snapshotMagic) + 4
+	hdr := len(snapshotMagic) + 4 + 1
 	if len(data) < hdr+4 || string(data[:len(snapshotMagic)]) != snapshotMagic {
 		return nil, fmt.Errorf("%w: not a snapshot file", ErrBadSnapshot)
 	}
 	if v := binary.LittleEndian.Uint32(data[len(snapshotMagic):]); v != SnapshotVersion {
 		return nil, fmt.Errorf("%w: version %d, want %d", ErrBadSnapshot, v, SnapshotVersion)
+	}
+	if data[hdr-1] != snapshotR2Layout {
+		return nil, fmt.Errorf("%w: incompatible version %d layout", ErrBadSnapshot, SnapshotVersion)
 	}
 	body, sum := data[:len(data)-4], binary.LittleEndian.Uint32(data[len(data)-4:])
 	if crc32.Checksum(body, castagnoli) != sum {
@@ -153,6 +162,7 @@ func ReadSnapshot(data []byte) (*State, error) {
 	s.mark.OccurredAt = d.varint()
 	s.clock = d.varint()
 	s.prunedBucket = pendingBucket(s.clock)
+	s.publishWithdrawalFrontier()
 
 	readTable(&d, s.methods, func(*struct{}, *decoder) {})
 	readTable(&d, s.devices, (*Device).decodeSnapshot)
@@ -161,7 +171,7 @@ func ReadSnapshot(data []byte) (*State, error) {
 	for range n {
 		id := d.string()
 		player := d.string()
-		s.Pending.m[id] = pendingVoid{player: player, t: d.varint()}
+		s.Pending.Add(id, player, d.varint())
 	}
 	if d.err == nil && len(d.b) != 0 {
 		d.err = fmt.Errorf("%w: %d trailing bytes", ErrBadSnapshot, len(d.b))
@@ -243,16 +253,6 @@ func (d *decoder) uint32() uint32 {
 		return 0
 	}
 	return uint32(v)
-}
-
-func (d *decoder) uint64() uint64 {
-	if len(d.b) < 8 {
-		d.fail("hash")
-		return 0
-	}
-	v := binary.LittleEndian.Uint64(d.b)
-	d.b = d.b[8:]
-	return v
 }
 
 func (d *decoder) bool() bool {

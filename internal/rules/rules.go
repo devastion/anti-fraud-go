@@ -146,10 +146,10 @@ func Evaluate(req Request, p *state.Player, d *state.Device, now int64) Decision
 	case DepositAttempt:
 		cardTesting(&dec, p, d, now)
 	case Withdrawal:
-		cashoutWithoutPlay(&dec, p)
+		cashoutWithoutPlay(&dec, p, now)
 		accountTakeover(&dec, p, now)
 		linkedAccounts(&dec, d, now)
-		newPayoutMethod(&dec, req, p)
+		newPayoutMethod(&dec, req, p, now)
 	case BonusClaim:
 		linkedAccounts(&dec, d, now)
 	}
@@ -205,11 +205,14 @@ func countDeclines(ds []state.Decline, now int64) (n, methods int32) {
 
 // cashoutWithoutPlay is R2: turnover since the last approved deposit is below
 // that deposit's amount.
-func cashoutWithoutPlay(dec *Decision, p *state.Player) {
-	if p == nil || !p.HasDeposit() || p.TurnoverEUR >= p.LastDepositEUR {
+func cashoutWithoutPlay(dec *Decision, p *state.Player, now int64) {
+	if p == nil {
 		return
 	}
-	dec.fire(Reason{Rule: R2CashoutWithoutPlay, TurnoverEUR: p.TurnoverEUR, DepositEUR: p.LastDepositEUR})
+	deposit, turnover := p.TurnoverAt(now)
+	if turnover < deposit {
+		dec.fire(Reason{Rule: R2CashoutWithoutPlay, TurnoverEUR: turnover, DepositEUR: deposit})
+	}
 }
 
 // accountTakeover is R3: password reset, payout method added and a device first
@@ -246,9 +249,9 @@ func linkedAccounts(dec *Decision, d *state.Device, now int64) {
 }
 
 // newPayoutMethod is R5: the withdrawal's payment method was never used in an
-// approved deposit. Fires for unknown players and unknown methods.
-func newPayoutMethod(dec *Decision, req Request, p *state.Player) {
-	if p != nil && req.PaymentMethodKnown && p.HasApprovedPM(req.PaymentMethod) {
+// approved deposit at or before now. Fires for unknown players and unknown methods.
+func newPayoutMethod(dec *Decision, req Request, p *state.Player, now int64) {
+	if p != nil && req.PaymentMethodKnown && p.HasApprovedPMAt(req.PaymentMethod, now) {
 		return
 	}
 	dec.fire(Reason{Rule: R5NewPayoutMethod})

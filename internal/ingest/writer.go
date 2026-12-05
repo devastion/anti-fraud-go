@@ -26,14 +26,13 @@ const (
 const (
 	dbTimeout      = 10 * time.Second
 	catchUpTimeout = 5 * time.Minute
-	lookupAttempts = 5
-	lookupBackoff  = 100 * time.Millisecond
 )
 
 // Errors returned by Submit.
 var (
 	ErrOverloaded = errors.New("ingest: queue is full")
 	ErrClosed     = errors.New("ingest: writer is closed")
+	ErrNotReady   = errors.New("ingest: projection unavailable")
 )
 
 // Log is the durable event log the writer flushes to.
@@ -85,6 +84,13 @@ type Writer struct {
 	// needCatchUp is set when an insert failed: it may have committed anyway,
 	// so the log can hold events that are not in memory. Writer goroutine only.
 	needCatchUp bool
+	gateMu      sync.Mutex
+	gateChanged chan struct{}
+	gateReaders int
+	gateWriting bool
+	unavailable atomic.Bool
+	retryCtx    context.Context
+	retryCancel context.CancelFunc
 }
 
 type pauseRequest struct {
@@ -106,11 +112,15 @@ func New(log Log, st *state.State, m *metrics.Metrics, cfg Config) *Writer {
 	if m == nil {
 		m = &metrics.Metrics{}
 	}
+	retryCtx, retryCancel := context.WithCancel(context.Background())
 	w := &Writer{
-		log:     log,
-		st:      st,
-		metrics: m,
-		cfg:     cfg,
+		retryCtx:    retryCtx,
+		retryCancel: retryCancel,
+		gateChanged: make(chan struct{}),
+		log:         log,
+		st:          st,
+		metrics:     m,
+		cfg:         cfg,
 		// Every request holds at least one event, so a channel with one slot
 		// per event of capacity never blocks a sender admitted by queued.
 		ch:      make(chan *request, cfg.QueueCapacity),
@@ -123,6 +133,63 @@ func New(log Log, st *state.State, m *metrics.Metrics, cfg Config) *Writer {
 // QueueDepth returns the number of events submitted but not yet acknowledged.
 func (w *Writer) QueueDepth() int64 { return w.queued.Load() }
 
+// Ready reports whether the in-memory projection is available.
+func (w *Writer) Ready() bool { return !w.unavailable.Load() }
+
+// AcquireRead admits a decision only while the projection is consistent.
+// A successful admission must be paired with ReleaseRead.
+func (w *Writer) AcquireRead(ctx context.Context) bool {
+	for {
+		w.gateMu.Lock()
+		if w.unavailable.Load() || ctx.Err() != nil {
+			w.gateMu.Unlock()
+			return false
+		}
+		if !w.gateWriting {
+			w.gateReaders++
+			w.gateMu.Unlock()
+			return true
+		}
+		changed := w.gateChanged
+		w.gateMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-changed:
+		}
+	}
+}
+
+func (w *Writer) notifyGate() { close(w.gateChanged); w.gateChanged = make(chan struct{}) }
+func (w *Writer) ReleaseRead() {
+	w.gateMu.Lock()
+	w.gateReaders--
+	if w.gateReaders == 0 {
+		w.notifyGate()
+	}
+	w.gateMu.Unlock()
+}
+func (w *Writer) lockProjection() {
+	w.gateMu.Lock()
+	w.gateWriting = true
+	for w.gateReaders != 0 {
+		changed := w.gateChanged
+		w.gateMu.Unlock()
+		<-changed
+		w.gateMu.Lock()
+	}
+	w.gateMu.Unlock()
+}
+func (w *Writer) unlockProjection() {
+	w.gateMu.Lock()
+	w.gateWriting = false
+	w.notifyGate()
+	w.gateMu.Unlock()
+}
+
+// StopRecovery cancels active and future writer-loop catch-up without closing the queue.
+func (w *Writer) StopRecovery() { w.retryCancel() }
+
 // Submit queues events, received at now (unix ms), and waits until the new
 // ones are persisted and applied. It returns ErrOverloaded without queueing
 // when the queue is full. If ctx ends first, the events are still processed.
@@ -131,6 +198,10 @@ func (w *Writer) Submit(ctx context.Context, events []state.Event, now int64) (R
 	if w.queued.Add(n) > int64(w.cfg.QueueCapacity) {
 		w.queued.Add(-n)
 		return Result{}, ErrOverloaded
+	}
+	if !w.Ready() {
+		w.queued.Add(-n)
+		return Result{}, ErrNotReady
 	}
 	req := &request{events: events, now: now, done: make(chan response, 1)}
 	w.mu.RLock()
@@ -156,6 +227,7 @@ func (w *Writer) Close() {
 	defer w.mu.Unlock()
 	if !w.closed {
 		w.closed = true
+		w.StopRecovery()
 		close(w.ch)
 	}
 }
@@ -169,6 +241,13 @@ func (w *Writer) Run() {
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
 	var batch []*request
+	retry := time.NewTimer(time.Hour)
+	if !retry.Stop() {
+		<-retry.C
+	}
+	defer retry.Stop()
+	var retryC <-chan time.Time
+	backoff := 100 * time.Millisecond
 	for {
 		var first *request
 		select {
@@ -178,7 +257,17 @@ func (w *Writer) Run() {
 			}
 			first = r
 		case p := <-w.ctrl:
-			p.done <- w.paused(p.fn)
+			p.done <- w.paused(w.retryCtx, p.fn)
+			continue
+		case <-retryC:
+			if err := w.catchUp(w.retryCtx); err != nil {
+				retry.Reset(backoff)
+				retryC = retry.C
+				backoff = min(backoff*2, time.Second)
+			} else {
+				retryC = nil
+				backoff = 100 * time.Millisecond
+			}
 			continue
 		}
 		batch = append(batch[:0], first)
@@ -199,6 +288,10 @@ func (w *Writer) Run() {
 		}
 		timer.Stop()
 		w.flush(batch, n)
+		if w.needCatchUp && retryC == nil {
+			retry.Reset(backoff)
+			retryC = retry.C
+		}
 		clear(batch)
 	}
 }
@@ -213,7 +306,7 @@ func (w *Writer) flush(batch []*request, n int) {
 		}
 	}
 	// Memory must hold every logged event before newer ones are applied.
-	if err := w.catchUp(); err != nil {
+	if err := w.catchUp(w.retryCtx); err != nil {
 		fail(err)
 		return
 	}
@@ -221,11 +314,14 @@ func (w *Writer) flush(batch []*request, n int) {
 	for _, r := range batch {
 		events = append(events, r.events...)
 	}
+	w.lockProjection()
+	defer w.unlockProjection()
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 	inserted, err := w.log.InsertEvents(ctx, events)
 	cancel()
 	if err != nil {
 		slog.Error("flush failed", "events", n, "err", err)
+		w.unavailable.Store(true)
 		w.needCatchUp = true
 		fail(err)
 		return
@@ -251,17 +347,22 @@ func (w *Writer) flush(batch []*request, n int) {
 	}
 	slices.SortFunc(rows, func(a, b state.Row) int { return cmp.Compare(a.Seq, b.Seq) })
 
-	late, err := w.st.Apply(context.Background(), rows, retryingLookup{w.log})
+	// All post-commit preflight lookups share a single deadline.
+	ctx, cancel = context.WithTimeout(context.Background(), dbTimeout)
+	late, err := w.st.Apply(ctx, rows, w.log)
+	cancel()
 	if err != nil {
 		// The rows are committed but not applied. Applying them with
 		// unresolved voids would make live state differ from a replay, so
 		// leave them to the catch-up that precedes the next flush.
-		slog.Error("bet lookup failed, flush left to catch-up", "err", err)
+		slog.Error("projection lookup failed, flush left to catch-up", "err", err)
+		w.unavailable.Store(true)
 		w.needCatchUp = true
 		fail(err)
 		return
 	}
 
+	w.unavailable.Store(false)
 	w.metrics.EventsAccepted.Add(int64(len(rows)))
 	w.metrics.Duplicates.Add(int64(n - len(rows)))
 	w.metrics.LateEvents.Add(int64(late))
@@ -271,30 +372,19 @@ func (w *Writer) flush(batch []*request, n int) {
 	}
 }
 
-// retryingLookup is the writer's bet lookup. The events are already
-// committed, so a failed lookup is retried before it is reported.
-type retryingLookup struct{ log ReplayLog }
-
-func (l retryingLookup) LookupBets(ctx context.Context, ids []string) (map[string]state.BetRef, error) {
-	for attempt := 1; ; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, dbTimeout)
-		refs, err := l.log.LookupBets(attemptCtx, ids)
-		cancel()
-		if err == nil || attempt == lookupAttempts {
-			return refs, err
-		}
-		time.Sleep(lookupBackoff)
-	}
-}
-
 // catchUp replays logged events that are not in memory after a failed insert.
 // The rows of a failed insert are never applied by the flush itself, so this
 // is the only way they reach memory before a restart.
-func (w *Writer) catchUp() error {
+func (w *Writer) catchUp(parent context.Context) error {
 	if !w.needCatchUp {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), catchUpTimeout)
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	w.lockProjection()
+	defer w.unlockProjection()
+	ctx, cancel := context.WithTimeout(parent, catchUpTimeout)
 	defer cancel()
 	n, err := Replay(ctx, w.log, w.st, 0)
 	w.metrics.EventsAccepted.Add(n)
@@ -306,12 +396,13 @@ func (w *Writer) catchUp() error {
 		slog.Warn("caught up events committed by a failed flush", "events", n)
 	}
 	w.needCatchUp = false
+	w.unavailable.Store(false)
 	return nil
 }
 
 // paused runs fn in the writer goroutine, after catching up with the log.
-func (w *Writer) paused(fn func() error) error {
-	if err := w.catchUp(); err != nil {
+func (w *Writer) paused(ctx context.Context, fn func() error) error {
+	if err := w.catchUp(ctx); err != nil {
 		return err
 	}
 	return fn()
@@ -326,6 +417,6 @@ func (w *Writer) Pause(fn func() error) error {
 	case w.ctrl <- p:
 		return <-p.done
 	case <-w.stopped:
-		return w.paused(fn)
+		return w.paused(w.retryCtx, fn)
 	}
 }

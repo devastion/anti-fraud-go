@@ -108,3 +108,39 @@ func BenchmarkApply(b *testing.B) {
 	}
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*size), "ns/event")
 }
+
+func BenchmarkDepositTailCompaction(b *testing.B) {
+	for _, n := range []int{1000, 10000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			for b.Loop() {
+				var p Player
+				for i := range n {
+					p.compactTurnover(int64(i))
+					// Alternating occurrence order, with none ready to settle.
+					p.recordDeposit(deposit{t: int64(n + i%2), seq: int64(i + 1), amount: 100}, int64(i))
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/deposit")
+		})
+	}
+}
+
+func BenchmarkWinWithUnexpiredTurnoverTails(b *testing.B) {
+	for _, n := range []int{1000, 100000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			var p Player
+			frontier := now - LateThresholdMs
+			p.recordDeposit(deposit{t: frontier - 2, seq: 1, amount: 100}, frontier-3)
+			p.compactTurnover(frontier)
+			for range n {
+				p.recordBet(Bet{T: now, AmountEUR: 10}, frontier)
+				p.recordBet(Bet{T: frontier - 1, AmountEUR: 10, voided: true, voidT: now}, frontier)
+			}
+			r := Row{Event: &Event{Type: EventWin, OccurredAt: now}}
+			b.ReportAllocs()
+			for b.Loop() {
+				p.Apply(&r, Handles{}, nil, nil, nil, now)
+			}
+		})
+	}
+}
