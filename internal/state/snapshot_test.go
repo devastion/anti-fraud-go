@@ -2,6 +2,7 @@ package state
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -42,8 +43,7 @@ func richEvents() []Event {
 func applyAll(s *State, events []Event, firstSeq int64) {
 	for i := range events {
 		rows := []Row{{Seq: firstSeq + int64(i), Event: &events[i], Now: now}}
-		refs, _ := s.PrepareVoids(rows)
-		s.Apply(rows, refs)
+		s.Apply(context.Background(), rows, nil)
 	}
 }
 
@@ -176,11 +176,9 @@ func TestStateDoesNotDependOnReceiveTime(t *testing.T) {
 	live, replayed := New(), New()
 	for i := range events {
 		rows := []Row{{Seq: int64(i + 1), Event: &events[i], Now: now + int64(i)*minute}}
-		refs, _ := live.PrepareVoids(rows)
-		live.Apply(rows, refs)
+		live.Apply(context.Background(), rows, nil)
 		rows[0].Now = 0
-		refs, _ = replayed.PrepareVoids(rows)
-		if late := replayed.Apply(rows, refs); late != 0 {
+		if late, _ := replayed.Apply(context.Background(), rows, nil); late != 0 {
 			t.Fatalf("replayed rows counted as late: %d", late)
 		}
 	}

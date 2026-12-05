@@ -1,7 +1,9 @@
 package gen
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"hash/fnv"
 	"slices"
 	"strconv"
@@ -134,7 +136,7 @@ func TestBackgroundShape(t *testing.T) {
 	now := cfg.Now.UnixMilli()
 
 	perPlayer := map[string]int{}
-	devices := map[string]map[string]bool{}       // player -> devices
+	devices := map[string]map[string]bool{}        // player -> devices
 	recentOnDevice := map[string]map[string]bool{} // device -> players in the last 30 days
 	methods := map[string]map[string]bool{}
 	types := map[state.EventType]int{}
@@ -257,11 +259,9 @@ func TestPlantedCasesHoldAgainstTheRuleEngine(t *testing.T) {
 	for i := range events {
 		rows[i] = state.Row{Seq: int64(i + 1), Event: &events[i]}
 	}
-	refs, missing := st.PrepareVoids(rows)
-	if len(missing) > 0 {
-		t.Fatalf("voids reference unknown bets: %v", missing)
+	if _, err := st.Apply(context.Background(), rows, noLookup{}); err != nil {
+		t.Fatal(err)
 	}
-	st.Apply(rows, refs)
 
 	now := m.GeneratedAt.Add(TestNowOffset).UnixMilli()
 	for _, c := range m.Cases {
@@ -288,4 +288,11 @@ func TestTooFewEventsIsAnError(t *testing.T) {
 	if _, err := Generate(cfg, func(*state.Event) error { return nil }); err == nil {
 		t.Fatal("want an error: planted events leave fewer than 3 per player")
 	}
+}
+
+// noLookup fails the test run if a void references a bet outside memory.
+type noLookup struct{}
+
+func (noLookup) LookupBets(context.Context, []string) (map[string]state.BetRef, error) {
+	return nil, errors.New("voids reference unknown bets")
 }

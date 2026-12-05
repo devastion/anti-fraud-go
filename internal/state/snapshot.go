@@ -21,14 +21,14 @@ import (
 //	methods: 256 x (count, count x id)
 //	devices: 256 x (count, count x device)
 //	players: 256 x (count, count x player)
-//	pending voids: count, count x (betId, t), sorted by betId
+//	pending voids: count, count x (betId, playerId, t), sorted by betId
 //	CRC-32C uint32 LE of everything before it
 //
 // Entities are written in index order, so a restored state assigns every ID
 // the same index. Encoding is canonical: equal states give equal bytes.
 const (
 	snapshotMagic   = "AFGOSNAP"
-	SnapshotVersion = 2
+	SnapshotVersion = 4
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -56,21 +56,23 @@ func (s *State) WriteSnapshot(w io.Writer) error {
 		return err
 	}
 
-	if buf, err = writeTable(out, buf, s.methods, func(b []byte, _ *struct{}) []byte { return b }); err != nil {
+	if buf, err = writeTable(out, buf, s.methods, func(_ *struct{}, b []byte) []byte { return b }); err != nil {
 		return err
 	}
-	if buf, err = writeTable(out, buf, s.devices, appendDevice); err != nil {
+	if buf, err = writeTable(out, buf, s.devices, (*Device).appendSnapshot); err != nil {
 		return err
 	}
-	if buf, err = writeTable(out, buf, s.players, appendPlayer); err != nil {
+	if buf, err = writeTable(out, buf, s.players, (*Player).appendSnapshot); err != nil {
 		return err
 	}
 
 	ids := slices.Sorted(maps.Keys(s.Pending.m))
 	buf = binary.AppendUvarint(buf, uint64(len(ids)))
 	for _, id := range ids {
+		v := s.Pending.m[id]
 		buf = appendString(buf, id)
-		buf = binary.AppendVarint(buf, s.Pending.m[id])
+		buf = appendString(buf, v.player)
+		buf = binary.AppendVarint(buf, v.t)
 	}
 	if _, err = flushBuf(out, buf); err != nil {
 		return err
@@ -86,14 +88,14 @@ func flushBuf(w io.Writer, buf []byte) ([]byte, error) {
 
 // writeTable encodes each shard of t under its read lock. Shards are flushed
 // to w as they are encoded, so the buffer stays around one shard in size.
-func writeTable[T any](w io.Writer, buf []byte, t *table[T], enc func([]byte, *T) []byte) ([]byte, error) {
+func writeTable[T any](w io.Writer, buf []byte, t *table[T], enc func(*T, []byte) []byte) ([]byte, error) {
 	for i := range t.shards {
 		sh := &t.shards[i]
 		sh.mu.RLock()
 		buf = binary.AppendUvarint(buf, uint64(len(sh.item)))
 		for pos := range sh.item {
 			buf = appendString(buf, sh.rev[pos])
-			buf = enc(buf, &sh.item[pos])
+			buf = enc(&sh.item[pos], buf)
 		}
 		sh.mu.RUnlock()
 		var err error
@@ -109,6 +111,10 @@ func appendString(b []byte, s string) []byte {
 	return append(b, s...)
 }
 
+func appendVarint(b []byte, v int64) []byte { return binary.AppendVarint(b, v) }
+
+func appendUvarint(b []byte, v uint64) []byte { return binary.AppendUvarint(b, v) }
+
 func appendBool(b []byte, v bool) []byte {
 	if v {
 		return append(b, 1)
@@ -117,46 +123,10 @@ func appendBool(b []byte, v bool) []byte {
 }
 
 func appendDeclines(b []byte, ds []Decline) []byte {
-	b = binary.AppendUvarint(b, uint64(len(ds)))
+	b = appendUvarint(b, uint64(len(ds)))
 	for _, d := range ds {
-		b = binary.AppendVarint(b, d.T)
-		b = binary.AppendUvarint(b, uint64(d.PM))
-	}
-	return b
-}
-
-func appendDevice(b []byte, d *Device) []byte {
-	b = appendDeclines(b, d.Declines)
-	b = binary.AppendUvarint(b, uint64(len(d.Players)))
-	for _, e := range d.Players {
-		b = binary.AppendUvarint(b, uint64(e.Player))
-		b = binary.AppendVarint(b, e.LastSeenT)
-	}
-	return b
-}
-
-func appendPlayer(b []byte, p *Player) []byte {
-	for _, v := range [...]int64{p.LastDepositT, p.LastDepositEUR, p.LastDepositSeq, p.TurnoverEUR,
-		p.LastPasswordResetT, p.LastPayoutMethodAddedT} {
-		b = binary.AppendVarint(b, v)
-	}
-	b = binary.AppendUvarint(b, uint64(len(p.RecentBets)))
-	for _, bet := range p.RecentBets {
-		b = binary.LittleEndian.AppendUint64(b, bet.IDHash)
-		b = binary.AppendVarint(b, bet.T)
-		b = binary.AppendVarint(b, bet.AmountEUR)
-		b = appendBool(b, bet.Voided)
-	}
-	b = appendDeclines(b, p.Declines)
-	b = binary.AppendUvarint(b, uint64(len(p.Devices)))
-	for _, d := range p.Devices {
-		b = binary.AppendUvarint(b, uint64(d.Device))
-		b = binary.AppendVarint(b, d.FirstSeenT)
-		b = appendBool(b, d.FirstSeenIsLogin)
-	}
-	b = binary.AppendUvarint(b, uint64(len(p.ApprovedPMs)))
-	for _, pm := range p.ApprovedPMs {
-		b = binary.AppendUvarint(b, uint64(pm))
+		b = appendVarint(b, d.T)
+		b = appendUvarint(b, uint64(d.PM))
 	}
 	return b
 }
@@ -184,13 +154,14 @@ func ReadSnapshot(data []byte) (*State, error) {
 	s.clock = d.varint()
 	s.prunedBucket = pendingBucket(s.clock)
 
-	readTable(&d, s.methods, func(*decoder, *struct{}) {})
-	readTable(&d, s.devices, decodeDevice)
-	readTable(&d, s.players, decodePlayer)
+	readTable(&d, s.methods, func(*struct{}, *decoder) {})
+	readTable(&d, s.devices, (*Device).decodeSnapshot)
+	readTable(&d, s.players, (*Player).decodeSnapshot)
 	n := d.count(2)
 	for range n {
 		id := d.string()
-		s.Pending.m[id] = d.varint()
+		player := d.string()
+		s.Pending.m[id] = pendingVoid{player: player, t: d.varint()}
 	}
 	if d.err == nil && len(d.b) != 0 {
 		d.err = fmt.Errorf("%w: %d trailing bytes", ErrBadSnapshot, len(d.b))
@@ -201,7 +172,7 @@ func ReadSnapshot(data []byte) (*State, error) {
 	return s, nil
 }
 
-func readTable[T any](d *decoder, t *table[T], dec func(*decoder, *T)) {
+func readTable[T any](d *decoder, t *table[T], dec func(*T, *decoder)) {
 	for i := range t.shards {
 		sh := &t.shards[i]
 		n := d.count(1)
@@ -212,7 +183,7 @@ func readTable[T any](d *decoder, t *table[T], dec func(*decoder, *T)) {
 			id := d.string()
 			sh.ids[id] = uint32(pos)
 			sh.rev[pos] = id
-			dec(d, &sh.item[pos])
+			dec(&sh.item[pos], d)
 		}
 		if d.err != nil {
 			return
@@ -230,44 +201,6 @@ func decodeDeclines(d *decoder) []Decline {
 		out[i] = Decline{T: d.varint(), PM: d.uint32()}
 	}
 	return out
-}
-
-func decodeDevice(d *decoder, dev *Device) {
-	dev.Declines = decodeDeclines(d)
-	if n := d.count(2); n > 0 {
-		dev.Players = make([]DevicePlayer, n)
-		for i := range dev.Players {
-			dev.Players[i] = DevicePlayer{Player: d.uint32(), LastSeenT: d.varint()}
-		}
-	}
-}
-
-func decodePlayer(d *decoder, p *Player) {
-	p.LastDepositT = d.varint()
-	p.LastDepositEUR = d.varint()
-	p.LastDepositSeq = d.varint()
-	p.TurnoverEUR = d.varint()
-	p.LastPasswordResetT = d.varint()
-	p.LastPayoutMethodAddedT = d.varint()
-	if n := d.count(11); n > 0 {
-		p.RecentBets = make([]Bet, n)
-		for i := range p.RecentBets {
-			p.RecentBets[i] = Bet{IDHash: d.uint64(), T: d.varint(), AmountEUR: d.varint(), Voided: d.bool()}
-		}
-	}
-	p.Declines = decodeDeclines(d)
-	if n := d.count(3); n > 0 {
-		p.Devices = make([]PlayerDevice, n)
-		for i := range p.Devices {
-			p.Devices[i] = PlayerDevice{Device: d.uint32(), FirstSeenT: d.varint(), FirstSeenIsLogin: d.bool()}
-		}
-	}
-	if n := d.count(1); n > 0 {
-		p.ApprovedPMs = make([]uint32, n)
-		for i := range p.ApprovedPMs {
-			p.ApprovedPMs[i] = d.uint32()
-		}
-	}
 }
 
 // decoder reads from b; after the first error every read returns zero.

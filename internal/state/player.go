@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/binary"
 	"math"
 	"slices"
 )
@@ -34,7 +35,7 @@ type PlayerDevice struct {
 }
 
 // Player is the rule state for one player. Timestamps are unix ms; 0 means never.
-// The zero value is a player with no history.
+// The zero value is a player with no history. Events change it only through Apply.
 type Player struct {
 	LastDepositT   int64
 	LastDepositEUR int64
@@ -42,13 +43,46 @@ type Player struct {
 	// TurnoverEUR is the sum of non-voided bets with T >= LastDepositT.
 	TurnoverEUR int64
 
-	LastPasswordResetT     int64
-	LastPayoutMethodAddedT int64
+	PasswordReset     MaxTS
+	PayoutMethodAdded MaxTS
 
 	RecentBets  []Bet
 	Declines    []Decline
 	Devices     []PlayerDevice
 	ApprovedPMs []uint32 // sorted ascending, unique
+}
+
+// Handles are the interned indexes of the device and payment method an event
+// refers to. Device is meaningful only when the event has a deviceId, Method
+// only for deposit events.
+type Handles struct {
+	Device, Method uint32
+}
+
+// Apply applies one persisted event. refs resolves the bets referenced by
+// voids and pending holds voids whose bet has not arrived (see
+// State.Apply); now is the pruning reference time. A bet later in the same
+// batch, or not found at all, makes a void pending until the bet arrives. A
+// bet of another player is ignored.
+func (p *Player) Apply(r *Row, h Handles, refs map[string]BetRef, pending *PendingVoids, now int64) {
+	ev, t := r.Event, r.Event.OccurredAt
+	if ev.DeviceID != "" {
+		p.seeDevice(h.Device, t, ev.Type == EventLogin)
+	}
+	switch ev.Type {
+	case EventDepositDeclined:
+		p.addDecline(t, h.Method, now)
+	case EventDepositApproved:
+		p.applyDepositApproved(t, r.Seq, ev.AmountEURE4, h.Method)
+	case EventBet:
+		p.applyBet(HashID(ev.EventID), t, ev.AmountEURE4, pending.Take(ev.EventID, ev.PlayerID), now)
+	case EventBetVoided:
+		p.applyVoid(r, refs, pending)
+	case EventPasswordReset:
+		p.PasswordReset.Observe(t)
+	case EventPayoutMethodAdded:
+		p.PayoutMethodAdded.Observe(t)
+	}
 }
 
 // HasDeposit reports whether the player has an approved deposit.
@@ -60,9 +94,9 @@ func (p *Player) HasApprovedPM(pm uint32) bool {
 	return ok
 }
 
-// SeeDevice records any event carrying a deviceId. The earliest sighting wins;
+// seeDevice records any event carrying a deviceId. The earliest sighting wins;
 // on a tie, a LOGIN marks the sighting as a login.
-func (p *Player) SeeDevice(dev uint32, t int64, isLogin bool) {
+func (p *Player) seeDevice(dev uint32, t int64, isLogin bool) {
 	for i := range p.Devices {
 		d := &p.Devices[i]
 		if d.Device != dev {
@@ -79,16 +113,16 @@ func (p *Player) SeeDevice(dev uint32, t int64, isLogin bool) {
 	p.Devices = append(p.Devices, PlayerDevice{Device: dev, FirstSeenT: t, FirstSeenIsLogin: isLogin})
 }
 
-// AddDecline records a DEPOSIT_DECLINED, pruning declines older than
+// addDecline records a DEPOSIT_DECLINED, pruning declines older than
 // DeclinesRetentionMs relative to now.
-func (p *Player) AddDecline(t int64, pm uint32, now int64) {
+func (p *Player) addDecline(t int64, pm uint32, now int64) {
 	p.Declines = append(pruneDeclines(p.Declines, now-DeclinesRetentionMs), Decline{T: t, PM: pm})
 }
 
-// ApplyDepositApproved records an approved deposit. If (t, seq) is newer than
+// applyDepositApproved records an approved deposit. If (t, seq) is newer than
 // the current last deposit, it becomes the last deposit and turnover is
 // recomputed from RecentBets.
-func (p *Player) ApplyDepositApproved(t, seq, amountEUR int64, pm uint32) {
+func (p *Player) applyDepositApproved(t, seq, amountEUR int64, pm uint32) {
 	if i, ok := slices.BinarySearch(p.ApprovedPMs, pm); !ok {
 		p.ApprovedPMs = slices.Insert(p.ApprovedPMs, i, pm)
 	}
@@ -105,9 +139,9 @@ func (p *Player) ApplyDepositApproved(t, seq, amountEUR int64, pm uint32) {
 	p.TurnoverEUR = sum
 }
 
-// ApplyBet records a BET. voided is true when a void for this bet arrived
+// applyBet records a BET. voided is true when a void for this bet arrived
 // first; such a bet is stored but never counted as turnover.
-func (p *Player) ApplyBet(idHash uint64, t, amountEUR int64, voided bool, now int64) {
+func (p *Player) applyBet(idHash uint64, t, amountEUR int64, voided bool, now int64) {
 	if !voided && t >= p.LastDepositT {
 		p.TurnoverEUR = addSat(p.TurnoverEUR, amountEUR)
 	}
@@ -115,9 +149,25 @@ func (p *Player) ApplyBet(idHash uint64, t, amountEUR int64, voided bool, now in
 		Bet{IDHash: idHash, T: t, AmountEUR: amountEUR, Voided: voided})
 }
 
-// ApplyVoid marks the bet with idHash as voided and removes it from turnover
+// applyVoid handles a BET_VOIDED. The bet is looked up in the player's recent
+// bets, then in refs.
+func (p *Player) applyVoid(r *Row, refs map[string]BetRef, pending *PendingVoids) {
+	ev := r.Event
+	if p.voidBet(HashID(ev.VoidedEventID)) {
+		return
+	}
+	ref, ok := refs[ev.VoidedEventID]
+	switch {
+	case !ok || ref.Seq > r.Seq:
+		pending.Add(ev.VoidedEventID, ev.PlayerID, ev.OccurredAt)
+	case ref.PlayerID == ev.PlayerID:
+		p.voidOutOfWindow(ref.T, ref.AmountEUR)
+	}
+}
+
+// voidBet marks the bet with idHash as voided and removes it from turnover
 // if it was counted. It returns false when the bet is not in RecentBets.
-func (p *Player) ApplyVoid(idHash uint64) bool {
+func (p *Player) voidBet(idHash uint64) bool {
 	for i := range p.RecentBets {
 		b := &p.RecentBets[i]
 		if b.IDHash != idHash {
@@ -134,32 +184,22 @@ func (p *Player) ApplyVoid(idHash uint64) bool {
 	return false
 }
 
-// ApplyVoidOutOfWindow handles a void whose bet (at t, amountEUR) is no longer
+// voidOutOfWindow handles a void whose bet (at t, amountEUR) is no longer
 // in RecentBets: it is removed from turnover if it was counted.
-func (p *Player) ApplyVoidOutOfWindow(t, amountEUR int64) {
+func (p *Player) voidOutOfWindow(t, amountEUR int64) {
 	if t >= p.LastDepositT {
 		p.TurnoverEUR -= amountEUR
 	}
 }
 
-// FindBet returns the bet with idHash from RecentBets.
-func (p *Player) FindBet(idHash uint64) (Bet, bool) {
+// findBet returns the bet with idHash from RecentBets.
+func (p *Player) findBet(idHash uint64) (Bet, bool) {
 	for _, b := range p.RecentBets {
 		if b.IDHash == idHash {
 			return b, true
 		}
 	}
 	return Bet{}, false
-}
-
-// ApplyPasswordReset records a PASSWORD_RESET (max-of).
-func (p *Player) ApplyPasswordReset(t int64) {
-	p.LastPasswordResetT = max(p.LastPasswordResetT, t)
-}
-
-// ApplyPayoutMethodAdded records a PAYOUT_METHOD_ADDED (max-of).
-func (p *Player) ApplyPayoutMethodAdded(t int64) {
-	p.LastPayoutMethodAddedT = max(p.LastPayoutMethodAddedT, t)
 }
 
 // addSat adds a non-negative amount, saturating at math.MaxInt64 so that huge
@@ -177,4 +217,63 @@ func pruneDeclines(s []Decline, cutoff int64) []Decline {
 
 func pruneBets(s []Bet, cutoff int64) []Bet {
 	return slices.DeleteFunc(s, func(b Bet) bool { return b.T < cutoff })
+}
+
+// Snapshot encoding. appendSnapshot and decodeSnapshot are a pair: a field
+// added to Player is added to both, in the same order, with a version bump.
+
+func (p *Player) appendSnapshot(b []byte) []byte {
+	b = appendVarint(b, p.LastDepositT)
+	b = appendVarint(b, p.LastDepositEUR)
+	b = appendVarint(b, p.LastDepositSeq)
+	b = appendVarint(b, p.TurnoverEUR)
+	b = p.PasswordReset.appendSnapshot(b)
+	b = p.PayoutMethodAdded.appendSnapshot(b)
+	b = appendUvarint(b, uint64(len(p.RecentBets)))
+	for _, bet := range p.RecentBets {
+		b = binary.LittleEndian.AppendUint64(b, bet.IDHash)
+		b = appendVarint(b, bet.T)
+		b = appendVarint(b, bet.AmountEUR)
+		b = appendBool(b, bet.Voided)
+	}
+	b = appendDeclines(b, p.Declines)
+	b = appendUvarint(b, uint64(len(p.Devices)))
+	for _, d := range p.Devices {
+		b = appendUvarint(b, uint64(d.Device))
+		b = appendVarint(b, d.FirstSeenT)
+		b = appendBool(b, d.FirstSeenIsLogin)
+	}
+	b = appendUvarint(b, uint64(len(p.ApprovedPMs)))
+	for _, pm := range p.ApprovedPMs {
+		b = appendUvarint(b, uint64(pm))
+	}
+	return b
+}
+
+func (p *Player) decodeSnapshot(d *decoder) {
+	p.LastDepositT = d.varint()
+	p.LastDepositEUR = d.varint()
+	p.LastDepositSeq = d.varint()
+	p.TurnoverEUR = d.varint()
+	p.PasswordReset.decodeSnapshot(d)
+	p.PayoutMethodAdded.decodeSnapshot(d)
+	if n := d.count(11); n > 0 {
+		p.RecentBets = make([]Bet, n)
+		for i := range p.RecentBets {
+			p.RecentBets[i] = Bet{IDHash: d.uint64(), T: d.varint(), AmountEUR: d.varint(), Voided: d.bool()}
+		}
+	}
+	p.Declines = decodeDeclines(d)
+	if n := d.count(3); n > 0 {
+		p.Devices = make([]PlayerDevice, n)
+		for i := range p.Devices {
+			p.Devices[i] = PlayerDevice{Device: d.uint32(), FirstSeenT: d.varint(), FirstSeenIsLogin: d.bool()}
+		}
+	}
+	if n := d.count(1); n > 0 {
+		p.ApprovedPMs = make([]uint32, n)
+		for i := range p.ApprovedPMs {
+			p.ApprovedPMs[i] = d.uint32()
+		}
+	}
 }

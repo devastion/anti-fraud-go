@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/devastion/anti-fraud-go/internal/metrics"
 	"github.com/devastion/anti-fraud-go/internal/state"
-	"github.com/devastion/anti-fraud-go/internal/store"
 )
 
 // Defaults from SPEC §3.
@@ -40,7 +38,7 @@ var (
 
 // Log is the durable event log the writer flushes to.
 type Log interface {
-	InsertEvents(ctx context.Context, events []state.Event) ([]store.Inserted, error)
+	InsertEvents(ctx context.Context, events []state.Event) ([]state.Inserted, error)
 	ReplayLog
 }
 
@@ -87,8 +85,6 @@ type Writer struct {
 	// needCatchUp is set when an insert failed: it may have committed anyway,
 	// so the log can hold events that are not in memory. Writer goroutine only.
 	needCatchUp bool
-
-	lastSnapshotSeq atomic.Int64 // watermark of the last snapshot written, or -1
 }
 
 type pauseRequest struct {
@@ -121,7 +117,6 @@ func New(log Log, st *state.State, m *metrics.Metrics, cfg Config) *Writer {
 		ctrl:    make(chan pauseRequest),
 		stopped: make(chan struct{}),
 	}
-	w.lastSnapshotSeq.Store(-1)
 	return w
 }
 
@@ -236,32 +231,36 @@ func (w *Writer) flush(batch []*request, n int) {
 		return
 	}
 
-	// Postgres inserts the first occurrence of a duplicated eventId, so the
-	// first occurrence in submission order is the accepted one.
-	seqs := make(map[string]int64, len(inserted))
+	seqs := make(map[int]int64, len(inserted))
 	for _, in := range inserted {
-		seqs[in.EventID] = in.Seq
+		seqs[in.Index] = in.Seq
 	}
 	rows := make([]state.Row, 0, len(inserted))
 	results := make([]Result, len(batch))
+	index := 0
 	for bi, r := range batch {
 		for i := range r.events {
-			if seq, ok := seqs[r.events[i].EventID]; ok {
-				delete(seqs, r.events[i].EventID)
+			if seq, ok := seqs[index]; ok {
 				rows = append(rows, state.Row{Seq: seq, Event: &r.events[i], Now: r.now})
 				results[bi].Accepted++
 			} else {
 				results[bi].Duplicates++
 			}
+			index++
 		}
 	}
 	slices.SortFunc(rows, func(a, b state.Row) int { return cmp.Compare(a.Seq, b.Seq) })
 
-	refs, missing := w.st.PrepareVoids(rows)
-	if len(missing) > 0 {
-		maps.Copy(refs, w.lookupBets(missing))
+	late, err := w.st.Apply(context.Background(), rows, retryingLookup{w.log})
+	if err != nil {
+		// The rows are committed but not applied. Applying them with
+		// unresolved voids would make live state differ from a replay, so
+		// leave them to the catch-up that precedes the next flush.
+		slog.Error("bet lookup failed, flush left to catch-up", "err", err)
+		w.needCatchUp = true
+		fail(err)
+		return
 	}
-	late := w.st.Apply(rows, refs)
 
 	w.metrics.EventsAccepted.Add(int64(len(rows)))
 	w.metrics.Duplicates.Add(int64(n - len(rows)))
@@ -272,20 +271,17 @@ func (w *Writer) flush(batch []*request, n int) {
 	}
 }
 
-// lookupBets fetches bets for voids that are not in memory. The events are
-// already committed, so a failed lookup is retried; if it keeps failing the
-// voids are treated as unmatched and wait in pendingVoids.
-func (w *Writer) lookupBets(ids []string) map[string]state.BetRef {
+// retryingLookup is the writer's bet lookup. The events are already
+// committed, so a failed lookup is retried before it is reported.
+type retryingLookup struct{ log ReplayLog }
+
+func (l retryingLookup) LookupBets(ctx context.Context, ids []string) (map[string]state.BetRef, error) {
 	for attempt := 1; ; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
-		refs, err := w.log.LookupBets(ctx, ids)
+		attemptCtx, cancel := context.WithTimeout(ctx, dbTimeout)
+		refs, err := l.log.LookupBets(attemptCtx, ids)
 		cancel()
-		if err == nil {
-			return refs
-		}
-		if attempt == lookupAttempts {
-			slog.Error("bet lookup failed, voids left pending", "voids", len(ids), "err", err)
-			return nil
+		if err == nil || attempt == lookupAttempts {
+			return refs, err
 		}
 		time.Sleep(lookupBackoff)
 	}
@@ -332,58 +328,4 @@ func (w *Writer) Pause(fn func() error) error {
 	case <-w.stopped:
 		return w.paused(fn)
 	}
-}
-
-// MarkSnapshot records that a snapshot at watermark seq already exists (for
-// example the one loaded at startup), so Snapshot skips it.
-func (w *Writer) MarkSnapshot(seq int64) { w.lastSnapshotSeq.Store(seq) }
-
-// SnapshotInfo describes a snapshot written by Snapshot.
-type SnapshotInfo struct {
-	Seq     int64         // watermark
-	Bytes   int64         // file size
-	Pause   time.Duration // time the writer was paused for
-	Elapsed time.Duration // total time, including fsync and rename
-	Skipped bool          // nothing was applied since the last snapshot
-}
-
-// Snapshot writes the state to path atomically, as a consistent cut at the
-// current watermark. The state is encoded while the writer is paused; fsync
-// and rename happen after it resumes. Decisions are not blocked. It does
-// nothing when no event was applied since the last snapshot it wrote.
-func (w *Writer) Snapshot(path string) (SnapshotInfo, error) {
-	start := time.Now()
-	var (
-		info SnapshotInfo
-		sf   *state.SnapshotFile
-	)
-	err := w.Pause(func() error {
-		pauseStart := time.Now()
-		info.Seq = w.st.Watermark().Seq
-		if info.Seq == w.lastSnapshotSeq.Load() {
-			info.Skipped = true
-			return nil
-		}
-		f, err := state.CreateSnapshot(path)
-		if err != nil {
-			return err
-		}
-		if err := f.Encode(w.st); err != nil {
-			f.Abort()
-			return err
-		}
-		sf = f
-		info.Pause = time.Since(pauseStart)
-		return nil
-	})
-	if err != nil || info.Skipped {
-		return info, err
-	}
-	info.Bytes = sf.Size()
-	if err := sf.Commit(); err != nil {
-		return info, err
-	}
-	w.lastSnapshotSeq.Store(info.Seq)
-	info.Elapsed = time.Since(start)
-	return info, nil
 }

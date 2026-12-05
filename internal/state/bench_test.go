@@ -1,6 +1,7 @@
 package state
 
 import (
+	"context"
 	"math/rand/v2"
 	"strconv"
 	"testing"
@@ -73,8 +74,8 @@ func benchBatches(n, size, players int) [][]Event {
 	return out
 }
 
-// BenchmarkApply measures the writer's apply path (PrepareVoids + Apply) for
-// one 2,000-event flush of the load test's mix and rate over 1M players. The
+// BenchmarkApply measures the writer's apply path (State.Apply) for one
+// 2,000-event flush of the load test's mix and rate over 1M players. The
 // 16 batches repeat every ~11 s of event time, so eventIds recur inside the
 // bets window; voids still resolve within their own batch.
 func BenchmarkApply(b *testing.B) {
@@ -92,8 +93,7 @@ func BenchmarkApply(b *testing.B) {
 			seq++
 			rows[i] = Row{Seq: seq, Event: &events[i], Now: events[i].OccurredAt}
 		}
-		refs, _ := s.PrepareVoids(rows)
-		s.Apply(rows, refs)
+		s.Apply(context.Background(), rows, nil)
 		base += size / 3
 	}
 	// Warm up: 10 minutes at 3,000 events/s, so the retention windows are full.

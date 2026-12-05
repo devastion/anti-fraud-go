@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"maps"
 	"time"
 
 	"github.com/devastion/anti-fraud-go/internal/state"
@@ -47,15 +46,9 @@ func Replay(ctx context.Context, log ReplayLog, st *state.State, chunk int) (int
 		for i := range events {
 			rows = append(rows, state.Row{Seq: seqs[i], Event: &events[i]})
 		}
-		refs, missing := st.PrepareVoids(rows)
-		if len(missing) > 0 {
-			found, err := log.LookupBets(ctx, missing)
-			if err != nil {
-				return err
-			}
-			maps.Copy(refs, found)
+		if _, err := st.Apply(ctx, rows, log); err != nil {
+			return err
 		}
-		st.Apply(rows, refs)
 		n += int64(len(rows))
 		events, seqs = events[:0], seqs[:0]
 		return nil
@@ -98,7 +91,7 @@ type RecoverStats struct {
 // and if it matches the log) and replays the events logged after it. An empty
 // snapshotPath means a full replay. A snapshot that is corrupt, of another
 // version, or taken from a different log (the event at its watermark seq has
-// another eventId or occurredAt) is ignored: Postgres is the source of truth.
+// another eventId or occurredAt) is ignored: the event log is the source of truth.
 func Recover(ctx context.Context, log RecoveryLog, snapshotPath string, chunk int) (*state.State, RecoverStats, error) {
 	start := time.Now()
 	var stats RecoverStats

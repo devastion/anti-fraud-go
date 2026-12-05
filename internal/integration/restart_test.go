@@ -16,15 +16,22 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 var (
 	buildOnce sync.Once
 	serverBin string
+	buildDir  string
 	buildErr  error
 )
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if buildDir != "" {
+		_ = os.RemoveAll(buildDir)
+	}
+	os.Exit(code)
+}
 
 // buildServer compiles cmd/server once per test run.
 func buildServer(t *testing.T) string {
@@ -35,6 +42,7 @@ func buildServer(t *testing.T) string {
 			buildErr = err
 			return
 		}
+		buildDir = dir
 		serverBin = filepath.Join(dir, "server")
 		out, err := exec.Command("go", "build", "-o", serverBin, "github.com/devastion/anti-fraud-go/cmd/server").CombinedOutput()
 		if err != nil {
@@ -87,7 +95,7 @@ func startServer(t *testing.T, dsn, snapshotPath string, extraEnv ...string) *pr
 	t.Helper()
 	addr := "127.0.0.1:" + strconv.Itoa(freePort(t))
 	cmd := exec.Command(buildServer(t))
-	cmd.Env = append(os.Environ(), "DATABASE_URL="+dsn, "ADDR="+addr, "TEST_MODE=true",
+	cmd.Env = append(os.Environ(), "SQLITE_PATH="+dsn, "ADDR="+addr, "TEST_MODE=true",
 		"SNAPSHOT_PATH="+snapshotPath, "SNAPSHOT_INTERVAL=1h")
 	cmd.Env = append(cmd.Env, extraEnv...)
 	logs := &syncBuffer{}
@@ -194,13 +202,8 @@ func (p *proc) recovery(wantSnapshotSeq, wantReplayed int64) {
 
 func queryInt(t *testing.T, dsn, sql string, args ...any) int64 {
 	t.Helper()
-	conn, err := pgx.Connect(context.Background(), dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close(context.Background())
 	var n int64
-	if err := conn.QueryRow(context.Background(), sql, args...).Scan(&n); err != nil {
+	if err := openSQL(t, dsn).QueryRowContext(context.Background(), sql, args...).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	return n
@@ -215,7 +218,7 @@ func maxSeq(t *testing.T, dsn string) int64 {
 // duplicate still consumes one.
 func countAfter(t *testing.T, dsn string, seq int64) int64 {
 	t.Helper()
-	return queryInt(t, dsn, "SELECT count(*) FROM events WHERE seq > $1", seq)
+	return queryInt(t, dsn, "SELECT count(*) FROM events WHERE seq > ?", seq)
 }
 
 func allDecisions(a *app, prefixes ...string) []string {
@@ -345,13 +348,15 @@ func TestKillDuringIngestionLosesNoAcknowledgedEvent(t *testing.T) {
 	p = startServer(t, dsn, snap)
 	t.Logf("acknowledged %d events; restart replayed %d after snapshot seq %d",
 		len(acked), p.metric("startup_replayed_events"), p.metric("startup_snapshot_seq"))
-	var stored int
-	pool := newAppOn(t, dsn).db.Pool()
-	if err := pool.QueryRow(context.Background(), "SELECT count(*) FROM events WHERE event_id = ANY($1)", acked).Scan(&stored); err != nil {
-		t.Fatal(err)
-	}
-	if stored != len(acked) {
-		t.Fatalf("%d of %d acknowledged events are in Postgres", stored, len(acked))
+	db := openSQL(t, dsn)
+	for _, id := range acked {
+		var stored int
+		if err := db.QueryRowContext(context.Background(), "SELECT count(*) FROM events WHERE event_id = ?", id).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored != 1 {
+			t.Fatalf("acknowledged event %s not found in SQLite", id)
+		}
 	}
 	for _, id := range acked {
 		if got := p.decide(t0, withdrawal(id, "pm-"+id)).String(); got != "HOLD R2_CASHOUT_WITHOUT_PLAY" {

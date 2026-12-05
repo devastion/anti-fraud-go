@@ -1,6 +1,4 @@
-// Package gen generates the synthetic data set (background activity plus
-// planted rule scenarios), loads it into Postgres and verifies the planted
-// scenarios against a running service.
+// Package gen generates synthetic data and planted rule scenarios.
 package gen
 
 import (

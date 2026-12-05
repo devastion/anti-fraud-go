@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/devastion/anti-fraud-go/internal/money"
+	"github.com/devastion/anti-fraud-go/internal/sqlitestore"
 	"github.com/devastion/anti-fraud-go/internal/state"
-	"github.com/devastion/anti-fraud-go/internal/store"
 )
 
 // fakeLog mimics the INSERT ... ON CONFLICT DO NOTHING semantics in memory.
@@ -26,6 +26,7 @@ type fakeLog struct {
 	block       chan struct{}
 	err         error
 	commitOnErr bool
+	lookupErr   error
 }
 
 type loggedEvent struct {
@@ -33,7 +34,7 @@ type loggedEvent struct {
 	ev  state.Event
 }
 
-func (f *fakeLog) InsertEvents(_ context.Context, events []state.Event) ([]store.Inserted, error) {
+func (f *fakeLog) InsertEvents(_ context.Context, events []state.Event) ([]state.Inserted, error) {
 	if f.block != nil {
 		<-f.block
 	}
@@ -42,15 +43,15 @@ func (f *fakeLog) InsertEvents(_ context.Context, events []state.Event) ([]store
 	if f.err != nil && !f.commitOnErr {
 		return nil, f.err
 	}
-	var out []store.Inserted
-	for _, ev := range events {
+	var out []state.Inserted
+	for i, ev := range events {
 		if f.ids[ev.EventID] {
 			continue
 		}
 		f.ids[ev.EventID] = true
 		f.seq++
 		f.logged = append(f.logged, loggedEvent{f.seq, ev})
-		out = append(out, store.Inserted{Seq: f.seq, EventID: ev.EventID})
+		out = append(out, state.Inserted{Seq: f.seq, EventID: ev.EventID, Index: i})
 	}
 	if f.err != nil {
 		return nil, f.err
@@ -59,7 +60,9 @@ func (f *fakeLog) InsertEvents(_ context.Context, events []state.Event) ([]store
 }
 
 func (f *fakeLog) LookupBets(context.Context, []string) (map[string]state.BetRef, error) {
-	return nil, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return nil, f.lookupErr
 }
 
 func (f *fakeLog) StreamEvents(_ context.Context, after int64, fn func(int64, *state.Event) error) error {
@@ -121,6 +124,32 @@ func TestSubmitCountsDuplicatesWithinAndAcrossRequests(t *testing.T) {
 	}
 	if d := w.QueueDepth(); d != 0 {
 		t.Fatalf("queue depth = %d after acknowledgement, want 0", d)
+	}
+}
+
+func TestSubmitUsesInsertedInputIndex(t *testing.T) {
+	ctx := context.Background()
+	log, err := sqlitestore.Open(ctx, filepath.Join(t.TempDir(), "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	st := state.New()
+	w := New(log, st, nil, Config{})
+	done := make(chan struct{})
+	go func() { w.Run(); close(done) }()
+	defer func() { w.Close(); <-done }()
+	events := []state.Event{
+		{EventID: "v", PlayerID: "p", Type: state.EventBetVoided, OccurredAt: 1, VoidedEventID: "bet"},
+		{EventID: "reused", PlayerID: "p", Type: state.EventBetVoided, OccurredAt: 2, VoidedEventID: "bet"},
+		{EventID: "reused", PlayerID: "p", Type: state.EventPasswordReset, OccurredAt: 3},
+	}
+	res, err := w.Submit(ctx, events, 3)
+	if err != nil || res != (Result{Accepted: 2, Duplicates: 1}) {
+		t.Fatalf("result = %+v, %v", res, err)
+	}
+	if mark := st.Watermark(); mark.EventID != "reused" || mark.OccurredAt != 3 {
+		t.Fatalf("watermark = %+v", mark)
 	}
 }
 
@@ -215,14 +244,15 @@ func TestSnapshotIsAConsistentCutAndSkipsWhenUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "snapshot.bin")
-	info, err := w.Snapshot(path)
+	snap := NewSnapshotter(w, st, nil, path, -1)
+	info, err := snap.Snapshot()
 	if err != nil || info.Skipped || info.Seq != 2 || info.Bytes == 0 {
 		t.Fatalf("got %+v, %v", info, err)
 	}
 	if _, err := os.Stat(path + ".tmp"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("temporary file left behind: %v", err)
 	}
-	if info, err := w.Snapshot(path); err != nil || !info.Skipped {
+	if info, err := snap.Snapshot(); err != nil || !info.Skipped {
 		t.Fatalf("second snapshot = %+v, %v; want skipped", info, err)
 	}
 	loaded, err := state.LoadSnapshot(path)
@@ -236,7 +266,7 @@ func TestSnapshotIsAConsistentCutAndSkipsWhenUnchanged(t *testing.T) {
 	if _, err := w.Submit(ctx, bets("c"), 1); err != nil {
 		t.Fatal(err)
 	}
-	if info, err := w.Snapshot(path); err != nil || info.Skipped || info.Seq != 3 {
+	if info, err := snap.Snapshot(); err != nil || info.Skipped || info.Seq != 3 {
 		t.Fatalf("third snapshot = %+v, %v", info, err)
 	}
 }
@@ -275,5 +305,33 @@ func TestReplayIsIndependentOfChunkSize(t *testing.T) {
 		if !state.Equal(st, ref) {
 			t.Fatalf("chunk %d: state differs from a single-chunk replay", chunk)
 		}
+	}
+}
+
+// A void whose bet lookup keeps failing must not be applied as unmatched:
+// the flush fails and the catch-up applies the committed rows later, so live
+// state stays equal to a replay.
+func TestFailedBetLookupIsLeftToCatchUp(t *testing.T) {
+	log := &fakeLog{lookupErr: errors.New("db down")}
+	st := state.New()
+	w := startWriterWithState(t, log, st, Config{})
+	ctx := context.Background()
+	void := []state.Event{{EventID: "v1", PlayerID: "p1", Type: state.EventBetVoided,
+		OccurredAt: 1, VoidedEventID: "b1"}}
+	if _, err := w.Submit(ctx, void, 1); err == nil {
+		t.Fatal("want the lookup error")
+	}
+	if seq := st.Watermark().Seq; seq != 0 || st.Pending.Len() != 0 {
+		t.Fatalf("watermark = %d, pending = %d; want nothing applied", seq, st.Pending.Len())
+	}
+
+	log.mu.Lock()
+	log.lookupErr = nil
+	log.mu.Unlock()
+	if _, err := w.Submit(ctx, bets("b2"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if seq := st.Watermark().Seq; seq != 2 || st.Pending.Len() != 1 {
+		t.Fatalf("watermark = %d, pending = %d; want 2 and 1", seq, st.Pending.Len())
 	}
 }

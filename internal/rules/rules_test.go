@@ -55,6 +55,51 @@ func reasonFor(t *testing.T, d Decision, rule Rule) Reason {
 	return Reason{}
 }
 
+// ledgerPlayer is the playerId of every event the helpers below apply.
+const ledgerPlayer = "p1"
+
+// applyEvent applies ev through Player.Apply, the only way events reach a
+// Player in production. pv holds the voids waiting for their bet.
+func applyEvent(p *state.Player, pv *state.PendingVoids, seq int64, ev state.Event, h state.Handles) {
+	ev.PlayerID = ledgerPlayer
+	p.Apply(&state.Row{Seq: seq, Event: &ev}, h, nil, pv, now)
+}
+
+// The helpers below apply one event to p with no pending voids.
+
+func depositApproved(p *state.Player, t, seq, amountEUR int64, pm uint32) {
+	applyEvent(p, state.NewPendingVoids(), seq, state.Event{Type: state.EventDepositApproved, OccurredAt: t, AmountEURE4: amountEUR},
+		state.Handles{Method: pm})
+}
+
+func declined(p *state.Player, t int64, pm uint32) {
+	applyEvent(p, state.NewPendingVoids(), 0, state.Event{Type: state.EventDepositDeclined, OccurredAt: t},
+		state.Handles{Method: pm})
+}
+
+func betPlaced(p *state.Player, id string, t, amountEUR int64) {
+	applyEvent(p, state.NewPendingVoids(), 0, state.Event{Type: state.EventBet, EventID: id, OccurredAt: t, AmountEURE4: amountEUR},
+		state.Handles{})
+}
+
+func passwordReset(p *state.Player, t int64) {
+	applyEvent(p, state.NewPendingVoids(), 0, state.Event{Type: state.EventPasswordReset, OccurredAt: t}, state.Handles{})
+}
+
+func payoutAdded(p *state.Player, t int64) {
+	applyEvent(p, state.NewPendingVoids(), 0, state.Event{Type: state.EventPayoutMethodAdded, OccurredAt: t}, state.Handles{})
+}
+
+// seenOn records a sighting of device dev: a LOGIN, or a WIN (any event
+// carrying a deviceId that changes nothing else).
+func seenOn(p *state.Player, dev uint32, t int64, login bool) {
+	typ := state.EventWin
+	if login {
+		typ = state.EventLogin
+	}
+	applyEvent(p, state.NewPendingVoids(), 0, state.Event{Type: typ, OccurredAt: t, DeviceID: "d"}, state.Handles{Device: dev})
+}
+
 // ledger drives a Player through money events the way the ingest writer will:
 // deposits get increasing seq numbers, and voids that miss RecentBets wait in
 // PendingVoids for their bet.
@@ -68,21 +113,22 @@ func newLedger() *ledger { return &ledger{pv: state.NewPendingVoids()} }
 
 func (l *ledger) deposit(t, amountEUR int64, pm uint32) {
 	l.seq++
-	l.p.ApplyDepositApproved(t, l.seq, amountEUR, pm)
+	l.depositWithSeq(t, l.seq, amountEUR, pm)
 }
 
 func (l *ledger) depositWithSeq(t, seq, amountEUR int64, pm uint32) {
-	l.p.ApplyDepositApproved(t, seq, amountEUR, pm)
+	applyEvent(&l.p, l.pv, seq, state.Event{Type: state.EventDepositApproved, OccurredAt: t, AmountEURE4: amountEUR},
+		state.Handles{Method: pm})
 }
 
 func (l *ledger) bet(id string, t, amountEUR int64) {
-	l.p.ApplyBet(state.HashID(id), t, amountEUR, l.pv.Take(id), now)
+	applyEvent(&l.p, l.pv, 0, state.Event{Type: state.EventBet, EventID: id, OccurredAt: t, AmountEURE4: amountEUR},
+		state.Handles{})
 }
 
 func (l *ledger) void(betID string, t int64) {
-	if !l.p.ApplyVoid(state.HashID(betID)) {
-		l.pv.Add(betID, t)
-	}
+	applyEvent(&l.p, l.pv, 0, state.Event{Type: state.EventBetVoided, OccurredAt: t, VoidedEventID: betID},
+		state.Handles{})
 }
 
 func declinesAt(pms []uint32, ts ...int64) []state.Decline {
@@ -215,10 +261,10 @@ func TestR1CountsDeclinesRecordedThroughApply(t *testing.T) {
 	var d state.Device
 	for i, pm := range []uint32{1, 2, 3, 1, 2} {
 		ts := now - int64(i)*minute
-		p.AddDecline(ts, pm, now)
+		declined(&p, ts, pm)
 		d.AddDecline(ts, pm, now)
 	}
-	p.AddDecline(now-20*minute, 9, now) // stale, outside the window
+	declined(&p, now-20*minute, 9) // stale, outside the window
 	dec := Evaluate(Request{Action: DepositAttempt}, &p, &d, now)
 	r := reasonFor(t, dec, R1CardTesting)
 	if r.PlayerDeclines != 5 || r.PlayerMethods != 3 || r.DeviceDeclines != 5 || r.DeviceMethods != 3 {
@@ -515,13 +561,13 @@ type takeover struct {
 func (tk takeover) player() *state.Player {
 	p := &state.Player{}
 	if tk.reset != 0 {
-		p.ApplyPasswordReset(tk.reset)
+		passwordReset(p, tk.reset)
 	}
 	if tk.payout != 0 {
-		p.ApplyPayoutMethodAdded(tk.payout)
+		payoutAdded(p, tk.payout)
 	}
 	if tk.login != 0 {
-		p.SeeDevice(42, tk.login, true)
+		seenOn(p, 42, tk.login, true)
 	}
 	return p
 }
@@ -560,10 +606,31 @@ func TestR3AccountTakeover(t *testing.T) {
 func TestR3MaxOfKeepsLatestTimestamp(t *testing.T) {
 	p := takeover{now - 5*minute, now - 5*minute, now - 5*minute}.player()
 	// Older, late-arriving events must not move the timestamps back.
-	p.ApplyPasswordReset(now - 2*day)
-	p.ApplyPayoutMethodAdded(now - 2*day)
+	passwordReset(p, now-2*day)
+	payoutAdded(p, now-2*day)
 	if !fired(evalWithdrawal(p), R3AccountTakeover) {
 		t.Fatal("R3 did not fire after older late events")
+	}
+}
+
+func TestR3FutureDatedEventDoesNotHideInWindowOne(t *testing.T) {
+	p := takeover{now - 5*minute, now - 5*minute, now - 5*minute}.player()
+	// Accepted up to 5 min ahead; it must not hide the in-window events.
+	passwordReset(p, now+4*minute)
+	payoutAdded(p, now+4*minute)
+	if !fired(evalWithdrawal(p), R3AccountTakeover) {
+		t.Fatal("R3 did not fire with future-dated events present")
+	}
+}
+
+func TestR4FutureDatedSightingDoesNotHideInWindowOne(t *testing.T) {
+	var d state.Device
+	for i := uint32(1); i <= 3; i++ {
+		d.SeePlayer(i, now-minute, now)
+	}
+	d.SeePlayer(3, now+4*minute, now)
+	if !fired(Evaluate(Request{Action: BonusClaim}, &state.Player{}, &d, now), R4LinkedAccounts) {
+		t.Fatal("R4 did not fire with a future-dated sighting present")
 	}
 }
 
@@ -577,45 +644,45 @@ func TestR3DeviceNovelty(t *testing.T) {
 		{
 			name: "previously seen device does not fire",
 			seeDev: func(p *state.Player) {
-				p.SeeDevice(dev, now-2*day, false) // e.g. a deposit from this device
-				p.SeeDevice(dev, now-10*minute, true)
+				seenOn(p, dev, now-2*day, false) // e.g. a deposit from this device
+				seenOn(p, dev, now-10*minute, true)
 			},
 		},
 		{
 			name: "device first seen via a non-login event does not fire",
 			seeDev: func(p *state.Player) {
-				p.SeeDevice(dev, now-10*minute, false)
+				seenOn(p, dev, now-10*minute, false)
 			},
 		},
 		{
 			name: "late, earlier event for the device makes it no longer new",
 			seeDev: func(p *state.Player) {
-				p.SeeDevice(dev, now-10*minute, true)
-				p.SeeDevice(dev, now-12*minute, false)
+				seenOn(p, dev, now-10*minute, true)
+				seenOn(p, dev, now-12*minute, false)
 			},
 		},
 		{
 			name: "late, earlier login replaces a non-login first sighting",
 			seeDev: func(p *state.Player) {
-				p.SeeDevice(dev, now-10*minute, false)
-				p.SeeDevice(dev, now-12*minute, true)
+				seenOn(p, dev, now-10*minute, false)
+				seenOn(p, dev, now-12*minute, true)
 			},
 			want: true,
 		},
 		{
 			name: "login at the same instant as the first sighting counts as login",
 			seeDev: func(p *state.Player) {
-				p.SeeDevice(dev, now-10*minute, false)
-				p.SeeDevice(dev, now-10*minute, true)
+				seenOn(p, dev, now-10*minute, false)
+				seenOn(p, dev, now-10*minute, true)
 			},
 			want: true,
 		},
 		{
 			name: "a later login on an old device does not help, another new device does",
 			seeDev: func(p *state.Player) {
-				p.SeeDevice(dev, now-2*day, false)
-				p.SeeDevice(dev, now-1*minute, true)
-				p.SeeDevice(dev+1, now-1*minute, true)
+				seenOn(p, dev, now-2*day, false)
+				seenOn(p, dev, now-1*minute, true)
+				seenOn(p, dev+1, now-1*minute, true)
 			},
 			want: true,
 		},
@@ -649,7 +716,7 @@ func TestR4LinkedAccounts(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := &state.Device{}
 			for i, ts := range tt.lastSeen {
-				d.Players = append(d.Players, state.DevicePlayer{Player: uint32(i), LastSeenT: ts})
+				d.Players = append(d.Players, state.DevicePlayer{Player: uint32(i), Seen: state.MaxTS{Last: ts}})
 			}
 			for _, action := range []Action{Withdrawal, BonusClaim} {
 				dec := Evaluate(Request{Action: action}, &state.Player{}, d, now)
@@ -699,18 +766,18 @@ func TestR5NewPayoutMethod(t *testing.T) {
 	}{
 		{
 			name:  "method used in an approved deposit does not fire",
-			build: func(p *state.Player) { p.ApplyDepositApproved(now-day, 1, 10000, pm) },
+			build: func(p *state.Player) { depositApproved(p, now-day, 1, 10000, pm) },
 			req:   Request{Action: Withdrawal, PaymentMethod: pm, PaymentMethodKnown: true},
 		},
 		{
 			name:  "method used only in declined deposits fires",
-			build: func(p *state.Player) { p.AddDecline(now-minute, pm, now) },
+			build: func(p *state.Player) { declined(p, now-minute, pm) },
 			req:   Request{Action: Withdrawal, PaymentMethod: pm, PaymentMethodKnown: true},
 			want:  true,
 		},
 		{
 			name:  "approved deposit with a different method fires",
-			build: func(p *state.Player) { p.ApplyDepositApproved(now-day, 1, 10000, pm+1) },
+			build: func(p *state.Player) { depositApproved(p, now-day, 1, 10000, pm+1) },
 			req:   Request{Action: Withdrawal, PaymentMethod: pm, PaymentMethodKnown: true},
 			want:  true,
 		},
@@ -722,7 +789,7 @@ func TestR5NewPayoutMethod(t *testing.T) {
 		},
 		{
 			name:  "never-seen payment method fires",
-			build: func(p *state.Player) { p.ApplyDepositApproved(now-day, 1, 10000, 0) },
+			build: func(p *state.Player) { depositApproved(p, now-day, 1, 10000, 0) },
 			req:   Request{Action: Withdrawal, PaymentMethodKnown: false},
 			want:  true,
 		},
@@ -745,7 +812,7 @@ func TestR5NewPayoutMethod(t *testing.T) {
 func TestApprovedPMsStaySortedAndUnique(t *testing.T) {
 	var p state.Player
 	for i, pm := range []uint32{5, 1, 9, 1, 5, 3} {
-		p.ApplyDepositApproved(now-int64(i)*minute, int64(i+1), 100, pm)
+		depositApproved(&p, now-int64(i)*minute, int64(i+1), 100, pm)
 	}
 	if want := []uint32{1, 3, 5, 9}; !slices.Equal(p.ApprovedPMs, want) {
 		t.Fatalf("ApprovedPMs = %v, want %v", p.ApprovedPMs, want)
@@ -759,11 +826,11 @@ func fraudster(t *testing.T) (*state.Player, *state.Device) {
 	l.deposit(now-10*minute, eur(t, "100.00"), 1)
 	l.bet("b1", now-9*minute, eur(t, "10.00"))
 	p := &l.p
-	p.ApplyPasswordReset(now - 8*minute)
-	p.ApplyPayoutMethodAdded(now - 7*minute)
-	p.SeeDevice(42, now-6*minute, true)
+	passwordReset(p, now-8*minute)
+	payoutAdded(p, now-7*minute)
+	seenOn(p, 42, now-6*minute, true)
 	for i, pm := range []uint32{2, 3, 4, 2, 3} {
-		p.AddDecline(now-int64(i)*minute, pm, now)
+		declined(p, now-int64(i)*minute, pm)
 	}
 	d := &state.Device{}
 	for i := range uint32(3) {
@@ -796,8 +863,8 @@ func TestCombinations(t *testing.T) {
 	})
 	t.Run("no rule fired gives ALLOW with empty reasons", func(t *testing.T) {
 		p := &state.Player{}
-		p.ApplyDepositApproved(now-day, 1, 10000, 1)
-		p.ApplyBet(state.HashID("b"), now-hour, 10000, false, now)
+		depositApproved(p, now-day, 1, 10000, 1)
+		betPlaced(p, "b", now-hour, 10000)
 		dec := Evaluate(Request{Action: Withdrawal, PaymentMethod: 1, PaymentMethodKnown: true}, p, nil, now)
 		if dec.Outcome != Allow || len(dec.Reasons()) != 0 {
 			t.Fatalf("got %s %v, want ALLOW []", dec.Outcome, rulesOf(dec))

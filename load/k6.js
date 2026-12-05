@@ -1,5 +1,5 @@
 // Load test (SPEC §10). Run through `make load`, which sets RUN_ID and then
-// checks that every accepted event reached Postgres.
+// checks that every accepted event reached SQLite.
 //
 // Env: BASE_URL (default http://app:8080), RUN_ID (required), DURATION
 // (default 10m), PLAYERS (default 1000000, the generator's ID space).
@@ -12,8 +12,8 @@ const BASE_URL = __ENV.BASE_URL || 'http://app:8080';
 const RUN_ID = __ENV.RUN_ID;
 const DURATION = __ENV.DURATION || '10m';
 const PLAYERS = parseInt(__ENV.PLAYERS || '1000000', 10);
-if (!RUN_ID) {
-  throw new Error('RUN_ID is required');
+if (!RUN_ID || !/^[a-zA-Z0-9_-]+$/.test(RUN_ID)) {
+  throw new Error('RUN_ID must contain only letters, digits, underscores or hyphens');
 }
 
 const acceptedEvents = new Counter('accepted_events'); // as reported by the server
@@ -79,7 +79,7 @@ const recent = [];
 let lastBet = null;
 
 function eventID(i) {
-  return `lt-${RUN_ID}-${exec.vu.idInTest}-${exec.vu.iterationInScenario}-${i}`;
+  return `lt-${RUN_ID}.${exec.vu.idInTest}-${exec.vu.iterationInScenario}-${i}`;
 }
 
 // newEvent returns a fresh event, or with 1% probability an exact resend of

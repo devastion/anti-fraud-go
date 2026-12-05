@@ -13,7 +13,7 @@ import (
 )
 
 // voidEdgeCases covers every way a void is resolved: from recent bets, from
-// Postgres (bet pruned from memory), pending until the bet arrives, against
+// SQLite (bet pruned from memory), pending until the bet arrives, against
 // another player's bet, and a second void of the same bet.
 func voidEdgeCases(prefix string) (before, after []ev) {
 	p, q := prefix+"vp", prefix+"vq"
@@ -25,7 +25,7 @@ func voidEdgeCases(prefix string) (before, after []ev) {
 		// 30 minutes late: appended, then pruned by the next bet of p.
 		bet(prefix+"old", p, "5.00", at(30*time.Minute)),
 		bet(prefix+"next", p, "70.00", at(2*time.Minute)),
-		void(prefix+"v-old", p, prefix+"old", at(time.Minute)), // resolved via Postgres
+		void(prefix+"v-old", p, prefix+"old", at(time.Minute)), // resolved via SQLite
 		void(prefix+"v-early", p, prefix+"later", at(time.Minute)),
 		bet(prefix+"other", q, "9.00", at(time.Minute)),
 		void(prefix+"v-other", p, prefix+"other", at(time.Minute)), // another player's bet: ignored
@@ -66,7 +66,7 @@ func TestSnapshotPlusTailReplayEqualsFullReplay(t *testing.T) {
 	a.expectDecision(t0, withdrawal("x-vp", "x-vpm"), "HOLD R2_CASHOUT_WITHOUT_PLAY")
 
 	path := filepath.Join(t.TempDir(), "snapshot.bin")
-	info, err := a.w.Snapshot(path)
+	info, err := ingest.NewSnapshotter(a.w, a.st, nil, path, -1).Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestSnapshotFromAnotherLogIsIgnored(t *testing.T) {
 		a.ingest(t0, e)
 	}
 	path := filepath.Join(t.TempDir(), "snapshot.bin")
-	if _, err := a.w.Snapshot(path); err != nil {
+	if _, err := ingest.NewSnapshotter(a.w, a.st, nil, path, -1).Snapshot(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -145,7 +145,7 @@ func TestSnapshotFromAnotherLogIsIgnored(t *testing.T) {
 
 	reseed := func(events []state.Event) {
 		t.Helper()
-		if _, err := a.db.Pool().Exec(ctx, "TRUNCATE events RESTART IDENTITY"); err != nil {
+		if _, err := openSQL(t, a.dsn).ExecContext(ctx, "DELETE FROM events; DELETE FROM sqlite_sequence WHERE name = 'events'"); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := a.db.InsertEvents(ctx, events); err != nil {
@@ -167,7 +167,7 @@ func TestSnapshotFromAnotherLogIsIgnored(t *testing.T) {
 	check("reseeded log")
 
 	// The log was truncated and is now shorter than the snapshot.
-	if _, err := a.db.Pool().Exec(ctx, "TRUNCATE events"); err != nil {
+	if _, err := openSQL(t, a.dsn).ExecContext(ctx, "DELETE FROM events"); err != nil {
 		t.Fatal(err)
 	}
 	check("truncated log")

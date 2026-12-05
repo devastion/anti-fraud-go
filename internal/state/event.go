@@ -3,7 +3,7 @@ package state
 
 import "github.com/devastion/anti-fraud-go/internal/money"
 
-// EventType is persisted as smallint in Postgres. Values are stable; never renumber.
+// EventType is persisted as an integer. Values are stable; never renumber.
 type EventType uint8
 
 const (
@@ -67,6 +67,13 @@ func ParseEventType(s string) (EventType, bool) {
 		return EventWithdrawalRequested, true
 	}
 	return EventUnknown, false
+}
+
+// Inserted identifies a newly persisted event and its position in the input batch.
+type Inserted struct {
+	Seq     int64
+	EventID string
+	Index   int
 }
 
 // Event is a validated player activity event.

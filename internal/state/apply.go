@@ -1,5 +1,10 @@
 package state
 
+import (
+	"context"
+	"maps"
+)
+
 // LateThresholdMs is how far behind now an event may occur before it counts
 // as late. Late events are still applied, best-effort.
 const LateThresholdMs = 5 * 60 * 1000
@@ -52,11 +57,16 @@ func (s *State) pruneNow() int64 { return s.clock - MaxFutureMs }
 // pruned. They are pruned whenever pruneNow enters a new second.
 func pendingBucket(clock int64) int64 { return max(0, (clock-MaxFutureMs)/1000) }
 
-// PrepareVoids resolves the bets referenced by the voids in rows, which must
+// BetLookup finds bets in the durable log, by eventId.
+type BetLookup interface {
+	LookupBets(ctx context.Context, ids []string) (map[string]BetRef, error)
+}
+
+// prepareVoids resolves the bets referenced by the voids in rows, which must
 // be sorted by seq, from the batch itself and from memory. It returns the
 // resolved bets and the IDs of the bets that must be looked up in the durable
-// log. Only the writer goroutine may call it.
-func (s *State) PrepareVoids(rows []Row) (refs map[string]BetRef, missing []string) {
+// log.
+func (s *State) prepareVoids(rows []Row) (refs map[string]BetRef, missing []string) {
 	for i := range rows {
 		if rows[i].Event.Type != EventBetVoided {
 			continue
@@ -92,16 +102,26 @@ func (s *State) findBet(playerID, betID string) (Bet, bool) {
 	sh.mu.RLock()
 	defer sh.mu.RUnlock()
 	if p := sh.find(playerID); p != nil {
-		return p.FindBet(HashID(betID))
+		return p.findBet(HashID(betID))
 	}
 	return Bet{}, false
 }
 
 // Apply applies rows, sorted by seq and newer than the watermark, to the
-// state. refs resolves the bets referenced by voids (see PrepareVoids); bets
-// not in refs are unknown. It returns the number of late events. Only the
-// writer goroutine may call it.
-func (s *State) Apply(rows []Row, refs map[string]BetRef) (late int) {
+// state. Bets referenced by voids are found in the batch, in memory, or
+// through lookup; a nil lookup means there are none outside memory. If the
+// lookup fails, nothing is applied and the error is returned, so a retry or
+// a replay sees the same state. It returns the number of late events. Only
+// the writer goroutine may call it.
+func (s *State) Apply(ctx context.Context, rows []Row, lookup BetLookup) (late int, err error) {
+	refs, missing := s.prepareVoids(rows)
+	if len(missing) > 0 && lookup != nil {
+		found, err := lookup.LookupBets(ctx, missing)
+		if err != nil {
+			return 0, err
+		}
+		maps.Copy(refs, found)
+	}
 	for i := range rows {
 		r := &rows[i]
 		if r.Now-r.Event.OccurredAt > LateThresholdMs {
@@ -115,7 +135,7 @@ func (s *State) Apply(rows []Row, refs map[string]BetRef) (late int) {
 			s.prunedBucket = b
 		}
 	}
-	return late
+	return late, nil
 }
 
 // apply applies one event. now is the pruning reference time (see pruneNow).
@@ -127,21 +147,19 @@ func (s *State) apply(r *Row, refs map[string]BetRef, now int64) {
 	player := ps.intern(ev.PlayerID, psIdx)
 	ps.mu.Unlock()
 
-	var pm uint32
+	var h Handles
 	if ev.Type == EventDepositApproved || ev.Type == EventDepositDeclined {
-		pm = s.internMethod(ev.PaymentMethodID)
+		h.Method = s.internMethod(ev.PaymentMethodID)
 	}
-
-	var dev uint32
 	if ev.DeviceID != "" {
 		ds, dsIdx := s.devices.shardFor(ev.DeviceID)
 		ds.mu.Lock()
-		dev = ds.intern(ev.DeviceID, dsIdx)
-		_, pos := splitIndex(dev)
+		h.Device = ds.intern(ev.DeviceID, dsIdx)
+		_, pos := splitIndex(h.Device)
 		d := ds.at(pos)
 		d.SeePlayer(player, t, now)
 		if ev.Type == EventDepositDeclined {
-			d.AddDecline(t, pm, now)
+			d.AddDecline(t, h.Method, now)
 		}
 		ds.mu.Unlock()
 	}
@@ -149,42 +167,7 @@ func (s *State) apply(r *Row, refs map[string]BetRef, now int64) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	_, pos := splitIndex(player)
-	p := ps.at(pos)
-	if ev.DeviceID != "" {
-		p.SeeDevice(dev, t, ev.Type == EventLogin)
-	}
-	switch ev.Type {
-	case EventDepositDeclined:
-		p.AddDecline(t, pm, now)
-	case EventDepositApproved:
-		p.ApplyDepositApproved(t, r.Seq, ev.AmountEURE4, pm)
-	case EventBet:
-		voided := s.Pending.Take(ev.EventID)
-		p.ApplyBet(HashID(ev.EventID), t, ev.AmountEURE4, voided, now)
-	case EventBetVoided:
-		s.applyVoid(p, r, refs)
-	case EventPasswordReset:
-		p.ApplyPasswordReset(t)
-	case EventPayoutMethodAdded:
-		p.ApplyPayoutMethodAdded(t)
-	}
-}
-
-// applyVoid handles a BET_VOIDED. The bet is looked up in the player's recent
-// bets, then in refs. A bet later in the same batch, or not found at all, makes
-// the void pending until the bet arrives. A bet of another player is ignored.
-func (s *State) applyVoid(p *Player, r *Row, refs map[string]BetRef) {
-	ev := r.Event
-	if p.ApplyVoid(HashID(ev.VoidedEventID)) {
-		return
-	}
-	ref, ok := refs[ev.VoidedEventID]
-	switch {
-	case !ok || ref.Seq > r.Seq:
-		s.Pending.Add(ev.VoidedEventID, ev.OccurredAt)
-	case ref.PlayerID == ev.PlayerID:
-		p.ApplyVoidOutOfWindow(ref.T, ref.AmountEUR)
-	}
+	ps.at(pos).Apply(r, h, refs, s.Pending, now)
 }
 
 func (s *State) internMethod(id string) uint32 {

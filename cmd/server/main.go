@@ -20,12 +20,13 @@ import (
 	"github.com/devastion/anti-fraud-go/internal/api"
 	"github.com/devastion/anti-fraud-go/internal/ingest"
 	"github.com/devastion/anti-fraud-go/internal/metrics"
+	"github.com/devastion/anti-fraud-go/internal/pathguard"
+	"github.com/devastion/anti-fraud-go/internal/sqlitestore"
 	"github.com/devastion/anti-fraud-go/internal/state"
-	"github.com/devastion/anti-fraud-go/internal/store"
 )
 
 const (
-	defaultSnapshotPath     = "/data/snapshot.bin"
+	defaultSnapshotPath     = "/data/sqlite-snapshot.bin"
 	defaultSnapshotInterval = 5 * time.Minute
 )
 
@@ -48,7 +49,7 @@ type config struct {
 
 func loadConfig() (config, error) {
 	c := config{
-		dsn:              os.Getenv("DATABASE_URL"),
+		dsn:              os.Getenv("SQLITE_PATH"),
 		addr:             os.Getenv("ADDR"),
 		snapshotPath:     defaultSnapshotPath,
 		snapshotInterval: defaultSnapshotInterval,
@@ -56,7 +57,7 @@ func loadConfig() (config, error) {
 		pprof:            os.Getenv("PPROF") == "1",
 	}
 	if c.dsn == "" {
-		return c, errors.New("DATABASE_URL is required")
+		return c, errors.New("SQLITE_PATH is required")
 	}
 	if c.addr == "" {
 		c.addr = ":8080"
@@ -77,6 +78,13 @@ func loadConfig() (config, error) {
 			c.snapshotPath = ""
 		}
 	}
+	if c.snapshotPath != "" {
+		for _, p := range []string{c.snapshotPath, c.snapshotPath + ".tmp"} {
+			if err := pathguard.DatabaseDistinct(c.dsn, p); err != nil {
+				return c, fmt.Errorf("unsafe snapshot path: %w", err)
+			}
+		}
+	}
 	return c, nil
 }
 
@@ -88,7 +96,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	db, err := store.Open(ctx, cfg.dsn)
+	db, err := sqlitestore.Open(ctx, cfg.dsn)
 	if err != nil {
 		return err
 	}
@@ -110,7 +118,10 @@ func run() error {
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		// Above the 30 s default pprof CPU profile and the group-commit wait.
+		WriteTimeout:   60 * time.Second,
+		MaxHeaderBytes: 16 << 10,
+		IdleTimeout:    120 * time.Second,
 	}
 	// Listen during recovery: /health/live is 200, /health/ready and the API are 503.
 	errc := make(chan error, 1)
@@ -164,8 +175,9 @@ func run() error {
 
 	w := ingest.New(db, st, m, ingest.Config{})
 	m.SetQueueDepth(w.QueueDepth)
+	loadedSeq := int64(-1)
 	if stats.SnapshotSeq > 0 && stats.Replayed == 0 {
-		w.MarkSnapshot(stats.SnapshotSeq)
+		loadedSeq = stats.SnapshotSeq
 	}
 	writerDone := make(chan struct{})
 	go func() {
@@ -175,8 +187,9 @@ func run() error {
 
 	snapCtx, stopSnapshots := context.WithCancel(context.Background())
 	var snapWG sync.WaitGroup
+	snap := ingest.NewSnapshotter(w, st, m, cfg.snapshotPath, loadedSeq)
 	if cfg.snapshotPath != "" {
-		snapWG.Go(func() { snapshotLoop(snapCtx, w, m, cfg.snapshotPath, cfg.snapshotInterval) })
+		snapWG.Go(func() { snap.Loop(snapCtx, cfg.snapshotInterval) })
 	}
 
 	srv.State, srv.Ingest = st, w
@@ -194,42 +207,12 @@ func run() error {
 	w.Close()
 	<-writerDone
 	if cfg.snapshotPath != "" {
-		takeSnapshot(w, m, cfg.snapshotPath)
+		snap.Take()
 	}
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}
 	return err
-}
-
-func snapshotLoop(ctx context.Context, w *ingest.Writer, m *metrics.Metrics, path string, every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			takeSnapshot(w, m, path)
-		}
-	}
-}
-
-func takeSnapshot(w *ingest.Writer, m *metrics.Metrics, path string) {
-	info, err := w.Snapshot(path)
-	switch {
-	case err != nil:
-		m.SnapshotFailures.Add(1)
-		slog.Error("snapshot failed", "path", path, "err", err)
-	case info.Skipped:
-		slog.Debug("snapshot skipped, nothing applied since the last one", "seq", info.Seq)
-	default:
-		m.Snapshots.Add(1)
-		m.SnapshotSeq.Store(info.Seq)
-		m.SnapshotBytes.Store(info.Bytes)
-		m.SnapshotPauseMicros.Store(info.Pause.Microseconds())
-		slog.Info("snapshot written", "seq", info.Seq, "bytes", info.Bytes, "pause", info.Pause, "elapsed", info.Elapsed)
-	}
 }
 
 // healthcheck is the container healthcheck (distroless has no curl): it

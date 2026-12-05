@@ -216,8 +216,8 @@ func cashoutWithoutPlay(dec *Decision, p *state.Player) {
 // seen via LOGIN, all within the last 60 minutes, in any order.
 func accountTakeover(dec *Decision, p *state.Player, now int64) {
 	if p == nil ||
-		!inWindow(p.LastPasswordResetT, now, TakeoverWindowMs) ||
-		!inWindow(p.LastPayoutMethodAddedT, now, TakeoverWindowMs) {
+		!inWindow(p.PasswordReset.AtOrBefore(now), now, TakeoverWindowMs) ||
+		!inWindow(p.PayoutMethodAdded.AtOrBefore(now), now, TakeoverWindowMs) {
 		return
 	}
 	for _, dev := range p.Devices {
@@ -236,7 +236,7 @@ func linkedAccounts(dec *Decision, d *state.Device, now int64) {
 	}
 	var n int32
 	for _, e := range d.Players {
-		if inWindow(e.LastSeenT, now, LinkedWindowMs) {
+		if inWindow(e.Seen.AtOrBefore(now), now, LinkedWindowMs) {
 			n++
 		}
 	}
