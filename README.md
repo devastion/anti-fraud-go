@@ -24,6 +24,8 @@ Stop the Compose services with `make down`. Do not use `docker compose down -v`:
 
 ## Documentation
 
+The [GitHub Pages site](https://devastion.github.io/anti-fraud-go/) includes the API reference, project guides, and [interactive benchmark results](https://devastion.github.io/anti-fraud-go/benchmarks/) once Pages is enabled. See the [publishing instructions](BENCHMARK.md#publish-the-documentation-and-viewer-on-github-pages).
+
 - [Architecture](ARCHITECTURE.md): data flow, rules and recovery.
 - [Architecture decisions](ADR.md): assumptions and trade-offs.
 - [Testing](TESTING.md): automated tests and seeded verification.

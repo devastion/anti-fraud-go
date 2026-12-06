@@ -2,6 +2,12 @@
 
 Historical measurements are reports, not fresh measurements of the current SQLite implementation. Full-scale SQLite seed, load and container workflows remain unverified; PostgreSQL results do not establish SQLite performance.
 
+## Publish the documentation and viewer on GitHub Pages
+
+In the GitHub repository, select **Settings → Pages → Build and deployment → Source → GitHub Actions**. Then run **Deploy docs and benchmarks to GitHub Pages** from the **Actions** tab on `main`, or push a change to the guides, `docs/`, or `benchmarks/` on `main`. The workflow uses `docs/` as the Pages source, with the documentation at the site root and the viewer at `benchmarks/` relative to that root. The default URLs are `https://devastion.github.io/anti-fraud-go/` and `https://devastion.github.io/anti-fraud-go/benchmarks/`.
+
+The workflow stages the repository guides and viewer assets into `docs/`, tests the viewer, and builds the static site. It does not run benchmarks, deploy the API, or publish files you import through the viewer. The published `benchmarks/runs/index.js` embeds full Markdown reports, including raw output and machine metadata. Review it before publishing. To publish new runs, commit the reports and updated index to `main`. For manual archive changes, regenerate the index as described below.
+
 ## Local results viewer
 
 Open `benchmarks/index.html` directly in a browser. It automatically displays the indexed microbenchmark runs from `benchmarks/runs/`. Select additional Markdown histories and/or saved load-test `results.txt` files to import them; a new selection replaces previous imports but not the archive. Files are read locally; no server or network connection is needed. The viewer shows parsed metrics and raw output, marking incomplete runs where possible. Microbenchmark and load-test measurements describe different workloads and are not directly comparable.

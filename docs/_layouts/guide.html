@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page.title | escape }} | {{ site.title | escape }}</title>
+  <link rel="stylesheet" href="./assets/guide.css">
+</head>
+<body>
+  <nav aria-label="Documentation">
+    <a href="./">Overview</a>
+    <a href="./api.html">API</a>
+    <a href="./ARCHITECTURE.html">Architecture</a>
+    <a href="./ADR.html">Decisions</a>
+    <a href="./TESTING.html">Testing</a>
+    <a href="./BENCHMARK.html">Benchmark guide</a>
+    <a href="./benchmarks/">Benchmark results</a>
+  </nav>
+  <main>
+    {{ content }}
+  </main>
+</body>
+</html>

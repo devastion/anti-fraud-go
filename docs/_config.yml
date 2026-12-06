@@ -1,0 +1,10 @@
+title: Anti-fraud API
+
+defaults:
+  - scope:
+      path: ''
+    values:
+      layout: guide
+
+plugins:
+  - jekyll-relative-links
