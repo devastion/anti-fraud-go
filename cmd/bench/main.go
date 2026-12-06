@@ -1,21 +1,26 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const command = "go test -run ^$ -bench . -benchmem ./internal/..."
-const logPath = "BENCHMARK_RUNS.md"
-const lockPath = "BENCHMARK_RUNS.md.lock"
+const logPath = "benchmarks/runs"
+const lockPath = "benchmarks/.runs.lock"
 
 type capture struct {
 	mu      sync.Mutex
@@ -75,80 +80,203 @@ func acquireLock(path string, timeout time.Duration) error {
 	}
 }
 
-func appendLog(path, lock string, transcript *os.File, status string, timeout time.Duration) (err error) {
+type indexError struct{ err error }
+
+func (e *indexError) Error() string { return e.err.Error() }
+func (e *indexError) Unwrap() error { return e.err }
+
+func appendLog(path, lock string, transcript *os.File, status string, completed time.Time, timeout time.Duration) (string, error) {
+	return appendLogWithMachine(path, lock, transcript, status, completed, timeout, machineLine())
+}
+
+func appendLogWithMachine(path, lock string, transcript *os.File, status string, completed time.Time, timeout time.Duration, machine string) (saved string, err error) {
+	if err = os.MkdirAll(filepath.Dir(lock), 0755); err != nil {
+		return "", err
+	}
 	if err = acquireLock(lock, timeout); err != nil {
-		return err
+		return "", err
 	}
 	defer func() { err = errors.Join(err, os.Remove(lock)) }()
-	if _, err = transcript.Seek(0, io.SeekStart); err != nil {
-		return err
+	if err = os.MkdirAll(path, 0755); err != nil {
+		return "", err
 	}
-	max, run := 0, 0
-	buf := make([]byte, 32768)
-	for {
-		n, readErr := transcript.Read(buf)
-		for _, b := range buf[:n] {
-			if b == '`' {
-				run++
-				if run > max {
-					max = run
-				}
-			} else {
-				run = 0
+	if _, err = transcript.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(transcript)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.Valid(data) || !utf8.ValidString(status) {
+		return "", errors.New("invalid UTF-8 in transcript or status")
+	}
+	max, count := 0, 0
+	for _, b := range data {
+		if b == '`' {
+			count++
+			if count > max {
+				max = count
 			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return readErr
+		} else {
+			count = 0
 		}
 	}
-	if _, err = transcript.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, f.Close()) }()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, f.Truncate(info.Size()))
-		}
-	}()
 	fence := strings.Repeat("`", max+1)
 	if len(fence) < 3 {
 		fence = "```"
 	}
-	_, err = fmt.Fprintf(f, "\n## %s\n\nCommand: `%s`\n\nStatus: %s\n\n%s\n", time.Now().UTC().Format(time.RFC3339), command, status, fence)
+	completed = completed.UTC().Truncate(time.Second)
+	entry := fmt.Sprintf("## %s\n\nCommand: `%s`\n\nStatus: %s\n\n%s\n\n%s\n%s\n%s\n", completed.Format(time.RFC3339), command, status, machine, fence, data, fence)
+	f, err := os.CreateTemp(path, ".run-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0644); err == nil {
+		_, err = writeAll(f, []byte(entry))
+	}
+	err = errors.Join(err, f.Close())
+	if err != nil {
+		return "", err
+	}
+	base := completed.Format("2006-01-02T150405Z")
+	for i := 1; i <= 999; i++ {
+		name := filepath.Join(path, fmt.Sprintf("%s-%03d.md", base, i))
+		err = os.Link(f.Name(), name)
+		if err == nil {
+			saved = name
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
+	if saved == "" {
+		return "", fmt.Errorf("all 999 filenames for %s are occupied", base)
+	}
+	if err = writeIndex(path); err != nil {
+		return saved, &indexError{err}
+	}
+	return saved, nil
+}
+
+type archiveEntry struct {
+	Name     string `json:"name"`
+	Markdown string `json:"markdown"`
+}
+
+var archiveName = regexp.MustCompile(`^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z)-([0-9]{3})\.md$`)
+
+func archiveTimestamp(name string) (time.Time, bool) {
+	match := archiveName.FindStringSubmatch(name)
+	if match == nil || match[2] == "000" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("2006-01-02T150405Z", match[1])
+	return t, err == nil && t.Format("2006-01-02T150405Z") == match[1]
+}
+
+func generateIndex(entries []archiveEntry) ([]byte, error) {
+	archive := make([]archiveEntry, 0, len(entries))
+	for _, entry := range entries {
+		timestamp, ok := archiveTimestamp(entry.Name)
+		if !ok {
+			continue
+		}
+		if !utf8.ValidString(entry.Markdown) {
+			return nil, fmt.Errorf("invalid UTF-8 in archive file %q", entry.Name)
+		}
+		remaining := entry.Markdown
+		var line string
+		for {
+			var more bool
+			line, remaining, more = strings.Cut(remaining, "\n")
+			if strings.TrimSpace(line) != "" || !more {
+				break
+			}
+		}
+		if strings.TrimSuffix(line, "\r") != "## "+timestamp.Format(time.RFC3339) {
+			continue
+		}
+		archive = append(archive, entry)
+	}
+	sort.Slice(archive, func(i, j int) bool { return archive[i].Name < archive[j].Name })
+	data, err := json.Marshal(archive)
+	if err != nil {
+		return nil, err
+	}
+	return append(append([]byte("window.BENCHMARK_RUNS = "), data...), ';', '\n'), nil
+}
+
+func archiveIndex(path string) ([]byte, error) {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return nil, err
+	}
+	var archive = make([]archiveEntry, 0)
+	for _, entry := range entries {
+		if _, ok := archiveTimestamp(entry.Name()); !ok || !entry.Type().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(path, entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		archive = append(archive, archiveEntry{entry.Name(), string(data)})
+	}
+	return generateIndex(archive)
+}
+
+func writeIndex(path string) (err error) {
+	data, err := archiveIndex(path)
 	if err != nil {
 		return err
 	}
-	if _, err = io.Copy(f, transcript); err != nil {
+	f, err := os.CreateTemp(path, ".index-*")
+	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(f, "\n%s\n", fence)
-	return err
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0644); err == nil {
+		_, err = writeAll(f, data)
+	}
+	err = errors.Join(err, f.Close())
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filepath.Join(path, "index.js"))
+}
+
+func reindex(path, lock string, timeout time.Duration) (err error) {
+	if err = os.MkdirAll(filepath.Dir(lock), 0755); err != nil {
+		return err
+	}
+	if err = acquireLock(lock, timeout); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.Remove(lock)) }()
+	if err = os.MkdirAll(path, 0755); err != nil {
+		return err
+	}
+	return writeIndex(path)
 }
 
 func run(out, diagnostic io.Writer) int {
 	transcript, err := os.CreateTemp(".", ".benchmark-transcript-*")
 	if err != nil {
-		fmt.Fprintf(diagnostic, "capture setup: %v\n", err)
+		fmt.Fprintf(diagnostic, "capture setup: unsaved: %v\n", err)
 		return 1
 	}
 	name := transcript.Name()
+	fmt.Fprintf(diagnostic, "capturing transcript at %s\n", name)
 	c := &capture{file: transcript}
 	stdout := &stream{capture: c, out: out}
 	stderr := &stream{capture: c, out: diagnostic}
+	machine := machineLine()
 	cmd := exec.Command("go", "test", "-run", "^$", "-bench", ".", "-benchmem", "./internal/...")
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	runErr := cmd.Run()
+	completed := time.Now().UTC()
 	code := 0
 	status := "success (exit 0)"
 	if runErr != nil {
@@ -161,11 +289,24 @@ func run(out, diagnostic io.Writer) int {
 	}
 	var recordErr error
 	if c.fileErr != nil {
-		recordErr = fmt.Errorf("capture: %w", c.fileErr)
+		recordErr = fmt.Errorf("capture: unsaved: %w", c.fileErr)
 	} else {
-		recordErr = appendLog(logPath, lockPath, transcript, status, 5*time.Second)
+		var saved string
+		saved, recordErr = appendLogWithMachine(logPath, lockPath, transcript, status, completed, 5*time.Second, machine)
+		if saved != "" {
+			var idxErr *indexError
+			if errors.As(recordErr, &idxErr) {
+				fmt.Fprintf(diagnostic, "%s saved; reindex needed: %v\n", saved, idxErr)
+			} else {
+				fmt.Fprintf(diagnostic, "saved: %s\n", saved)
+			}
+		}
 		if recordErr != nil {
-			recordErr = fmt.Errorf("append: %w", recordErr)
+			if saved == "" {
+				recordErr = fmt.Errorf("append: unsaved: %w", recordErr)
+			} else {
+				recordErr = fmt.Errorf("append: %w", recordErr)
+			}
 		}
 	}
 	if stdout.outErr != nil {
@@ -193,5 +334,16 @@ func run(out, diagnostic io.Writer) int {
 
 func main() {
 	signal.Ignore(syscall.SIGPIPE)
+	if len(os.Args) == 2 && os.Args[1] == "--reindex" {
+		if err := reindex(logPath, lockPath, 5*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "reindex: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: bench [--reindex]")
+		os.Exit(2)
+	}
 	os.Exit(run(os.Stdout, os.Stderr))
 }

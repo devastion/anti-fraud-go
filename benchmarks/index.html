@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Benchmark runs | Anti-fraud</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="runs/index.js" defer></script>
+  <script src="viewer.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell"><span class="brand-mark" aria-hidden="true">◈</span> Anti-fraud <span class="topbar-separator" aria-hidden="true">/</span> Engineering</div>
+  </header>
+  <main class="shell">
+    <div class="heading">
+      <div>
+        <p class="eyebrow">Performance &amp; testing</p>
+        <h1>Benchmark runs</h1>
+        <p class="intro">Explore your benchmark history and saved load-test results in one place.</p>
+      </div>
+      <span class="local-badge"><span aria-hidden="true">●</span> Works offline</span>
+    </div>
+
+    <section class="import-panel" aria-labelledby="import-title">
+      <div>
+        <p class="eyebrow">Your results</p>
+        <h2 id="import-title">Bring in more results</h2>
+        <p>Archived benchmarks load automatically. Add saved files to see them alongside the archive.</p>
+        <p class="privacy-note">Your files stay on this device.</p>
+      </div>
+      <div class="file-field">
+        <label for="files">Choose result files</label>
+        <p id="file-help">Select benchmark <code>.md</code> files or saved load-test <code>results.txt</code> files. A new selection replaces previous imports; the archive stays.</p>
+        <input id="files" type="file" multiple accept=".md,.txt,text/plain,text/markdown" aria-describedby="file-help">
+      </div>
+    </section>
+    <div class="messages">
+      <p id="archive-message" role="status" class="message">Loading benchmark archive…</p>
+      <p id="message" role="status" class="message">No extra files selected.</p>
+    </div>
+
+    <section class="results-section" aria-labelledby="micro-title">
+      <div class="section-heading"><div><p class="eyebrow">Go benchmarks</p><h2 id="micro-title">Microbenchmarks</h2></div><span id="micro-count" class="count">0 RUNS</span></div>
+      <p class="section-note">In-process measurements; these do not measure end-to-end HTTP latency.</p>
+      <div id="micro-runs" class="runs"><div class="empty">No archived or imported microbenchmark runs yet.</div></div>
+    </section>
+
+    <section class="results-section" aria-labelledby="load-title">
+      <div class="section-heading"><div><p class="eyebrow">k6 load tests</p><h2 id="load-title">Load tests</h2></div><span id="load-count" class="count">0 RUNS</span></div>
+      <p class="section-note">End-to-end workload results. Compare runs only when their workloads and environments are comparable.</p>
+      <div id="load-runs" class="runs"><div class="empty">Choose saved <code>results.txt</code> files above to see load-test runs.</div></div>
+    </section>
+  </main>
+  <footer class="shell">Benchmark viewer <span aria-hidden="true">/</span> Local files are never uploaded.</footer>
+</body>
+</html>

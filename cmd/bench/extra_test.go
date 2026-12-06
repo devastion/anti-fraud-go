@@ -34,7 +34,15 @@ func TestInterruptedWrites(t *testing.T) {
 	}
 }
 func TestMainHelper(t *testing.T) {
-	if os.Getenv("BENCH_TEST_HELPER") == "1" {
+	switch os.Getenv("BENCH_TEST_HELPER") {
+	case "1":
+		os.Args = os.Args[:1]
+		main()
+	case "2":
+		os.Args = []string{os.Args[0], "--reindex"}
+		main()
+	case "3":
+		os.Args = os.Args[:1]
 		main()
 	}
 }
@@ -71,7 +79,11 @@ func TestClosedStdout(t *testing.T) {
 	if !strings.Contains(stderr.String(), "live stdout:") || !strings.Contains(stderr.String(), "second stderr") {
 		t.Fatalf("stderr: %s", stderr.String())
 	}
-	b, err := os.ReadFile(filepath.Join(dir, logPath))
+	files, err := filepath.Glob(filepath.Join(dir, logPath, "*.md"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("archive files %v: %v", files, err)
+	}
+	b, err := os.ReadFile(files[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +111,10 @@ func TestSuccessiveRunsPreserveHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if err = os.WriteFile(logPath, []byte("existing history\n"), 0644); err != nil {
+	if err = os.MkdirAll(logPath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(logPath, "old.md"), []byte("existing history\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
@@ -107,12 +122,17 @@ func TestSuccessiveRunsPreserveHistory(t *testing.T) {
 			t.Fatalf("run %d: %d", i, code)
 		}
 	}
-	b, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatal(err)
+	files, err := filepath.Glob(filepath.Join(logPath, "*.md"))
+	if err != nil || len(files) != 3 {
+		t.Fatalf("history: %v %v", files, err)
 	}
-	if !strings.HasPrefix(string(b), "existing history\n") || strings.Count(string(b), "run output") != 2 || strings.Count(string(b), "Command: ") != 2 {
-		t.Fatalf("history: %s", b)
+	b, err := os.ReadFile(filepath.Join(logPath, "old.md"))
+	if err != nil || string(b) != "existing history\n" {
+		t.Fatalf("old history: %s %v", b, err)
+	}
+	index, err := os.ReadFile(filepath.Join(logPath, "index.js"))
+	if err != nil || strings.Count(string(index), "run output") != 2 {
+		t.Fatalf("index: %s %v", index, err)
 	}
 }
 
@@ -133,7 +153,10 @@ func TestRunAppendFailureRetainsTranscript(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if err = os.Mkdir(logPath, 0700); err != nil {
+	if err = os.MkdirAll(filepath.Dir(logPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(logPath, []byte("blocked"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	var out, diag bytes.Buffer

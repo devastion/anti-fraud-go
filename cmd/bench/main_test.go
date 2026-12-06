@@ -52,7 +52,11 @@ func TestRun(t *testing.T) {
 			if string(args) != "test\n-run\n^$\n-bench\n.\n-benchmem\n./internal/...\n" {
 				t.Fatalf("args %q", args)
 			}
-			data, err := os.ReadFile(logPath)
+			files, err := filepath.Glob(filepath.Join(logPath, "*.md"))
+			if err != nil || len(files) != 1 {
+				t.Fatalf("archive files %v: %v", files, err)
+			}
+			data, err := os.ReadFile(files[0])
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -114,13 +118,13 @@ func TestAppendLockAndErrors(t *testing.T) {
 	if err := os.Mkdir(lock, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := appendLog(log, lock, f, "ok", time.Millisecond); err == nil || !strings.Contains(err.Error(), "stale") {
+	if _, err := appendLog(log, lock, f, "ok", time.Now(), time.Millisecond); err == nil || !strings.Contains(err.Error(), "stale") {
 		t.Fatalf("stale lock: %v", err)
 	}
 	if err := os.Remove(lock); err != nil {
 		t.Fatal(err)
 	}
-	if err := appendLog(dir, lock, f, "ok", time.Second); err == nil {
+	if _, err := appendLog(f.Name(), lock, f, "ok", time.Now(), time.Second); err == nil {
 		t.Fatal("expected append error")
 	}
 	var wg sync.WaitGroup
@@ -128,7 +132,12 @@ func TestAppendLockAndErrors(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		f := transcript()
 		wg.Add(1)
-		go func() { defer wg.Done(); defer f.Close(); errs <- appendLog(log, lock, f, "ok", time.Second) }()
+		go func() {
+			defer wg.Done()
+			defer f.Close()
+			_, err := appendLog(log, lock, f, "ok", time.Now(), time.Second)
+			errs <- err
+		}()
 	}
 	wg.Wait()
 	close(errs)
@@ -137,12 +146,15 @@ func TestAppendLockAndErrors(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	b, err := os.ReadFile(log)
-	if err != nil {
-		t.Fatal(err)
+	files, err := filepath.Glob(filepath.Join(log, "*.md"))
+	if err != nil || len(files) != 8 {
+		t.Fatalf("entries: %v %v", files, err)
 	}
-	if strings.Count(string(b), "hello") != 8 {
-		t.Fatalf("entries: %s", b)
+	for _, name := range files {
+		b, err := os.ReadFile(name)
+		if err != nil || !strings.Contains(string(b), "hello") {
+			t.Fatalf("entry: %s %v", b, err)
+		}
 	}
 }
 

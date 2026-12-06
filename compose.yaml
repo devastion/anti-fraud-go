@@ -6,11 +6,8 @@ services:
     image: anti-fraud-go:latest
     environment:
       SQLITE_PATH: /data/events.sqlite
-      # Tuned from the SPEC's 1500MiB: ~500 MB live heap with GOGC=200 would
-      # otherwise grow to the limit and exceed the 1.2 GB RSS budget.
       GOMEMLIMIT: ${GOMEMLIMIT:-1100MiB}
       GOGC: ${GOGC:-200}
-      # Set to an empty string to disable snapshots (forces a full replay).
       SNAPSHOT_PATH: ${SNAPSHOT_PATH-/data/sqlite-snapshot.bin}
       TEST_MODE: ${TEST_MODE:-false}
       PPROF: ${PPROF:-0}
@@ -25,9 +22,35 @@ services:
       interval: 2s
       timeout: 3s
       retries: 3
-      # Replaying 10M events takes a while; failures don't count meanwhile.
       start_period: 10m
       start_interval: 1s
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2g
+
+  bench:
+    image: golang:1.26-alpine
+    profiles: ["bench"]
+    user: "${BENCH_UID:-65532}:${BENCH_GID:-65532}"
+    working_dir: /src
+    environment:
+      HOME: /tmp
+      GOCACHE: /tmp/go-build
+      GOMODCACHE: /tmp/go-mod
+      CGO_ENABLED: "0"
+      GOMAXPROCS: "2"
+      BENCH_HOST_CPU_MODEL: ${BENCH_HOST_CPU_MODEL:-}
+      BENCH_HOST_LOGICAL_CPUS: ${BENCH_HOST_LOGICAL_CPUS:-}
+      BENCH_HOST_RAM_MIB: ${BENCH_HOST_RAM_MIB:-}
+      BENCH_HOST_OS: ${BENCH_HOST_OS:-}
+      BENCH_HOST_ARCH: ${BENCH_HOST_ARCH:-}
+      GOMEMLIMIT: ${GOMEMLIMIT:-1100MiB}
+      GOGC: ${GOGC:-200}
+    volumes:
+      - .:/src
+    command: ["go", "run", "./cmd/bench"]
     deploy:
       resources:
         limits:
@@ -95,6 +118,20 @@ services:
         limits:
           cpus: "${K6_CPUS:-4}"
           memory: 2g
+
+  offline-browser:
+    image: mcr.microsoft.com/playwright:v1.58.2-noble@sha256:6446946a1d9fd62d9ae501312a2d76a43ee688542b21622056a372959b65d63d
+    profiles: ["browser"]
+    user: pwuser
+    network_mode: none
+    volumes:
+      - ./benchmarks/index.html:/viewer/index.html:ro
+      - ./benchmarks/style.css:/viewer/style.css:ro
+      - ./benchmarks/viewer.js:/viewer/viewer.js:ro
+      - ./benchmarks/runs/index.js:/viewer/runs/index.js:ro
+      - ./benchmarks/offline-browser.js:/check.js:ro
+      - ./benchmarks/offline-browser-results.txt:/fixture/results.txt:ro
+    entrypoint: ["node", "/check.js"]
 
 volumes:
   sqlite_data:

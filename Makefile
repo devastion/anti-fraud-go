@@ -1,5 +1,7 @@
 SHELL := /bin/bash
 COMPOSE := docker compose
+BENCH_UID ?= $(shell id -u)
+BENCH_GID ?= $(shell id -g)
 
 # testcontainers needs DOCKER_HOST when the socket is not at /var/run/docker.sock
 # (OrbStack, Colima, Docker Desktop on some setups).
@@ -48,8 +50,8 @@ manifest: ## Copy the generated manifest to the project root
 test: ## Run Go tests with the race detector
 	go test -race ./...
 
-bench: ## Run Go microbenchmarks
-	go run ./cmd/bench
+bench: ## Run 2-CPU Go microbenchmarks in Docker
+	BENCH_UID=$(BENCH_UID) BENCH_GID=$(BENCH_GID) $(COMPOSE) --profile bench run --rm -T bench
 
 # k6 load test (DURATION=10m by default), lost-event check, results table.
 load: ## Run the load test and lost-event check

@@ -1,0 +1,5 @@
+== results (run offline-smoke, 1m) ==
+requests  123
+k6 thresholds  pass
+lost-event check  pass
+no restart / OOM kill (app)  pass

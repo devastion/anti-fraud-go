@@ -40,6 +40,12 @@ These records consolidate decisions and assumptions from the earlier specificati
 
 A previous host microbenchmark record reports median decision evaluation 23.3 ns/op and apply 171.5 ns/event over ten runs after an architecture refactor; the earlier baseline was a single run, so the difference was not attributed to the refactor. These are historical measurements, not current guarantees.
 
+## ADR 7: Local DBHub reads the Compose SQLite volume
+
+**Decision.** Pi-Bolt launches DBHub as a one-off Compose service over stdio. DBHub has no network access and mounts the SQLite volume read-only, including WAL sidecar files. It does not need a host DSN.
+
+**Consequences.** DBHub can start before the app, but SQLite is opened on the first tool call. Use `make up` (or `make seed` for a fresh seeded database) before querying so the database and its WAL sidecars are available.
+
 ## ADR 8: Player-scoped voids and projection recovery
 
 **Decision.** Deduplicate voids by player and referenced bet, rather than by bet alone, so another player's void cannot prevent the owner's void. Pending voids retain candidates for each player until the bet arrives or the existing retention limit expires. The SQLite index is replaced transactionally without rewriting event rows. Snapshot version 6 records pending candidates and the earliest approval time per payment method; older snapshots are discarded and the event log is replayed.
@@ -48,8 +54,16 @@ A previous host microbenchmark record reports median decision evaluation 23.3 ns
 
 **Rollout and limitations.** Previously rejected voids are absent from the log and must be resubmitted. Once different players have stored voids for the same bet, the previous binary cannot recreate its global unique index; reverting the binary alone is not a supported rollback. Preserve the database and reconcile post-upgrade events before any separately approved restoration. R2 and R5 evaluate activity against decision time. R2 keeps a compacted turnover prefix and a timestamped tail; withdrawals before the inclusive projection frontier return 503 `AS_OF_UNAVAILABLE` instead of an inexact decision. A backdated deposit may require sequence-bounded reconstruction from SQLite, and repeated scans can delay decisions while the writer holds the projection gate. Full-scale replay, migration and workload performance remain unverified.
 
-## ADR 7: Local DBHub reads the Compose SQLite volume
+## ADR 9: Offline benchmark archive index
 
-**Decision.** Pi-Bolt launches DBHub as a one-off Compose service over stdio. DBHub has no network access and mounts the SQLite volume read-only, including WAL sidecar files. It does not need a host DSN.
+**Decision.** Replace the paired benchmark workflow with one Compose container using a 2-CPU quota and `GOMAXPROCS=2`, archiving one dated Markdown result and generating a JavaScript index for the static viewer. The index embeds records for direct browser use without a server or directory access. Historical paired reports remain compatible; Markdown histories and load-test artifacts can still be imported manually.
 
-**Consequences.** DBHub can start before the app, but SQLite is opened on the first tool call. Use `make up` (or `make seed` for a fresh seeded database) before querying so the database and its WAL sidecars are available.
+**Consequences.** A quota is a cap, not a reservation; other workloads can affect timings. A disposable-copy smoke test verified the single-container workflow on Docker Desktop with two CPUs; interruption and rootless Docker remain unverified. Use a user-owned, writable checkout; Docker UID mapping, particularly with rootless or user-namespace configurations, can prevent container writes even when numeric IDs appear to match. No system configuration changes are required by this workflow.
+
+**Machine metadata.** Each new saved run carries a `Machine-v1` snapshot taken before the benchmark: runner Go version, OS, architecture, logical CPUs and available `/proc/cpuinfo` CPU model; current cgroup v2 `cpu.max` and `memory.max`; and inherited `GOMAXPROCS`, `GOMEMLIMIT` and `GOGC` environment values. Cgroup observations are not verified effective caps because ancestors may impose tighter limits. Optional `BENCH_HOST_CPU_MODEL`, `BENCH_HOST_LOGICAL_CPUS`, `BENCH_HOST_RAM_MIB`, `BENCH_HOST_OS` and `BENCH_HOST_ARCH` are operator reports, not detected host facts; omitted or invalid values are unknown. A direct runner observes its own environment, while Docker, remote daemons and VMs can make that environment different from the physical host. Compose passes these host fields through and sets or defaults the Go settings. Existing archives and paired reports remain supported, including transcript-derived information when available.
+
+The report and generated index include operator-supplied values; do not supply secrets or unwanted identifying information. The metadata collector does not collect a hostname. An unsaved raw transcript lacks the in-memory metadata snapshot, so manual recovery cannot recover that snapshot from the transcript.
+
+A saved record and its index are separate writes, so interruption can leave the index stale. Rebuild the saved archive index with `go run ./cmd/bench --reindex` after an interrupted update or manual archive change; this does not recover an unsaved transcript. Recover retained transcripts manually. Old `.benchmark-session-*` directories remain untouched and cannot be directly published via the new CLI. Publication on signals and the absence of orphaned containers are not guaranteed; inspect Docker and retained files when needed. The index duplicates eligible archive records and grows with them; file publication does not promise power-loss durability.
+
+**Browser smoke-check diagnostics.** Firefox startup warnings do not indicate failure when the file-based smoke check passes. Keep the container's existing security and network settings; suppress Firefox stdout/stderr only on success and retain a bounded diagnostic tail for failures. Do not automatically delete orphaned one-off containers: other services may be running under the same Compose project.

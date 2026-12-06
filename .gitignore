@@ -3,3 +3,8 @@ load/results/
 manifest.json
 /BENCHMARK_RUNS.md.lock/
 /.benchmark-transcript-*
+/benchmarks/.runs.lock/
+/benchmarks/runs/.run-*
+/benchmarks/runs/.index-*
+/.benchmark-session-*/
+/.benchmark-host
