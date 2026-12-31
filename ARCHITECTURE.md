@@ -8,12 +8,41 @@ The original performance targets were 3,000 events/s and 500 decisions/s concurr
 
 ## Data flow
 
+Event ingestion:
+
+```mermaid
+flowchart TD
+    request[POST /events] --> valid{Every event valid?}
+    valid -->|No| rejected[400: reject the whole request]
+    valid -->|Yes| room{Room in the queue?}
+    room -->|No| overload[503: overloaded]
+    room -->|Yes| writer[Single writer collects a flush]
+    writer --> commit[(SQLite: insert and commit, skip duplicates)]
+    commit --> apply[Apply inserted rows in memory]
+    apply --> acknowledge[Acknowledge the request]
+```
+
 1. `POST /events` accepts one object or an array of 1–500 events. The entire request is validated before enqueueing; one invalid event rejects it. Bodies are limited to 1 MiB. Required fields depend on event type. Timestamps require an RFC 3339 offset or `Z`, and no more than five minutes of future skew is accepted.
 2. A bounded queue admits up to 50,000 unacknowledged events. One writer collects whole requests until 2,000 events or 5 ms after the first request; a flush can exceed 2,000 because requests are not split. Overload returns 503.
 3. The writer inserts in input order in a SQLite transaction. Unique event IDs and a partial unique index on the referenced bet for voids make conflicts duplicates. The first stored event ID wins even if a later payload differs. Only inserted rows are applied, in sequence order, after commit; the request is acknowledged after application. Client cancellation does not cancel already queued work.
 4. `POST /decisions` validates its request, acquires player and optional device views under read locks, and evaluates rules using the request clock. It does not query SQLite. The HTTP decoding and response path can allocate; the pure rule evaluator is separate.
 
 An insert failure triggers catch-up before a subsequent flush or snapshot. If resolving a void fails after commit, the writer retries lookup, fails the request if necessary, and catches up before applying newer work. A lost response does not imply the event was not committed; retries are deduplicated.
+
+Decision evaluation:
+
+```mermaid
+flowchart TD
+    request[POST /decisions] --> valid{Valid request?}
+    valid -->|No| rejected[400]
+    valid -->|Yes| views[Read player and optional device state from memory]
+    views --> rules[Evaluate the rules for this action]
+    rules --> hold{Any HOLD rule fired?}
+    hold -->|Yes| holdResult[HOLD]
+    hold -->|No| review{Any REVIEW rule fired?}
+    review -->|Yes| reviewResult[REVIEW]
+    review -->|No| allowResult[ALLOW]
+```
 
 ## Rule projection
 
@@ -34,6 +63,19 @@ All fired rules are returned in rule order; HOLD outranks REVIEW, which outranks
 Voids refer to `voidedEventId`. The projection resolves bets from the current batch, memory or the log; a void preceding its bet is pending for the voiding player. A void of another player's known bet does not change that player's state. Recent bet IDs are represented by 64-bit hashes, so collisions are an accepted risk; turnover addition saturates at the integer maximum and is no longer exact after saturation.
 
 ## Recovery and operations
+
+Startup recovery:
+
+```mermaid
+flowchart TD
+    start[Open the SQLite log] --> snapshot{Snapshot valid and matches the log?}
+    snapshot -->|Yes| tail[Load it and replay events after its watermark]
+    snapshot -->|No| full[Replay the full log]
+    tail --> success{Recovery succeeded?}
+    full --> success
+    success -->|Yes| ready[Ready: APIs accept requests]
+    success -->|No| failed[Exit with an error]
+```
 
 At startup the server opens the SQLite log in WAL mode with FULL synchronous writes and a bounded busy timeout. It attempts to load a versioned, checksummed binary snapshot and verifies its watermark against the log's sequence, event ID and occurrence time. Invalid, stale or incompatible snapshots are ignored; replay streams the log after the watermark in sequence order. Recovery failure prevents readiness. Liveness remains available during recovery; readiness and the event and decision APIs return 503 until recovery completes.
 
