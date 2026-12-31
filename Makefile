@@ -9,7 +9,7 @@ DOCKER_HOST ?= $(shell docker context inspect -f '{{.Endpoints.docker.Host}}' 2>
 export DOCKER_HOST
 
 .DEFAULT_GOAL := help
-.PHONY: help up down build seed recovery verify test bench manifest load
+.PHONY: help up down build seed recovery verify test bench manifest load docs docs-build
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*##"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z_-]+:.*?##/ { printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
@@ -46,6 +46,14 @@ verify: ## Verify the seeded scenarios
 # Copy the manifest out of its volume, e.g. for running verify on the host.
 manifest: ## Copy the generated manifest to the project root
 	docker run --rm -v anti-fraud-go_sqlite_manifest:/m -v $(CURDIR):/host busybox cp /m/manifest.json /host/manifest.json
+
+docs: ## Serve the documentation site locally
+	cd docs && pnpm install --frozen-lockfile
+	cd docs && pnpm dev
+
+docs-build: ## Build the documentation site into docs/doc_build
+	cd docs && pnpm install --frozen-lockfile
+	cd docs && pnpm build
 
 test: ## Run Go tests with the race detector
 	go test -race ./...

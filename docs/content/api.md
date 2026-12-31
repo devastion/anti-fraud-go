@@ -38,11 +38,11 @@ curl --fail-with-body http://localhost:8080/decisions \
   --data '{"playerId":"demo-player","action":"WITHDRAWAL","paymentMethodId":"demo-method","amount":"10.00","currency":"EUR"}'
 ```
 
-On a fresh instance, after the example deposit and before any play, expect `HOLD` with `R2_CASHOUT_WITHOUT_PLAY`. A response contains `decision` (`ALLOW`, `REVIEW`, or `HOLD`) and a `reasons` array. The API does not store decision responses. See the [rule table and evaluation semantics](ARCHITECTURE.html#rule-projection).
+On a fresh instance, after the example deposit and before any play, expect `HOLD` with `R2_CASHOUT_WITHOUT_PLAY`. A response contains `decision` (`ALLOW`, `REVIEW`, or `HOLD`) and a `reasons` array. The API does not store decision responses. See the [rule table and evaluation semantics](./ARCHITECTURE.md#rule-projection).
 
 ## Health, errors and metrics
 
 - `GET /health/live` checks liveness; `GET /health/ready` checks whether the projection can serve requests.
 - `GET /metrics` exposes Prometheus text metrics.
 - Invalid JSON, invalid fields, and oversized bodies produce a `400`. The event endpoint can return `503` during overload; both POST endpoints can return `503` during recovery. A withdrawal can also return `503 AS_OF_UNAVAILABLE` when the projection cannot evaluate it exactly at the requested time.
-- The API normally uses its server clock. `X-Test-Now` overrides it only with `TEST_MODE=true`; see [seeded verification](TESTING.html#seeded-scenario-verification).
+- The API normally uses its server clock. `X-Test-Now` overrides it only with `TEST_MODE=true`; see [seeded verification](./TESTING.md#seeded-scenario-verification).

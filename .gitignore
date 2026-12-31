@@ -8,3 +8,11 @@ manifest.json
 /benchmarks/runs/.index-*
 /.benchmark-session-*/
 /.benchmark-host
+
+/docs/node_modules/
+/docs/doc_build/
+/docs/content/ADR.md
+/docs/content/ARCHITECTURE.md
+/docs/content/BENCHMARK.md
+/docs/content/TESTING.md
+/docs/content/public/benchmarks/

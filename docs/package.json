@@ -1,0 +1,23 @@
+{
+  "name": "anti-fraud-docs",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.31.0",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "stage": "node scripts/stage.mjs",
+    "dev": "pnpm run stage && rspress dev",
+    "build": "pnpm run stage && rspress build",
+    "preview": "rspress preview"
+  },
+  "dependencies": {
+    "@rspress/core": "2.2.1",
+    "rspress-plugin-mermaid": "2.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "7.1.2"
+  }
+}

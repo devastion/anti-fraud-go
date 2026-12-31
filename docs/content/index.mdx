@@ -1,0 +1,52 @@
+---
+title: Overview
+pageType: custom
+hero:
+  name: Anti-fraud API
+  text: Payment-risk decisions from player activity
+  tagline: One Go process records activity in SQLite and checks fraud rules against an in-memory view of it.
+  actions:
+    - theme: brand
+      text: API reference
+      link: /api
+    - theme: alt
+      text: Architecture
+      link: /ARCHITECTURE
+features:
+  - title: Durable event log
+    details: Events are stored and deduplicated in SQLite before the API acknowledges them.
+    icon: 🗄️
+    link: /ARCHITECTURE#data-flow
+    span: 6
+  - title: In-memory rule evaluation
+    details: Decisions read an in-memory projection and do not query SQLite.
+    icon: ⚡
+    link: /ARCHITECTURE#rule-projection
+    span: 6
+  - title: Explainable decisions
+    details: Each response returns ALLOW, REVIEW or HOLD with every rule that fired.
+    icon: 🔎
+    link: /api#evaluate-risk-post-decisions
+    span: 6
+  - title: Snapshot recovery
+    details: Restarts load a verified snapshot when one is usable, then replay the remaining log.
+    icon: ♻️
+    link: /ARCHITECTURE#recovery-and-operations
+    span: 6
+---
+
+import {
+  HomeBackground,
+  HomeFeature,
+  HomeHero,
+  getCustomMDXComponent,
+} from '@rspress/core/theme';
+import Overview from './_overview.mdx';
+
+<HomeBackground />
+<HomeHero />
+<HomeFeature />
+
+<div className="rp-doc home-guide">
+  <Overview components={getCustomMDXComponent()} />
+</div>

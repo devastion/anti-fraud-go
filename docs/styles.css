@@ -1,0 +1,28 @@
+:root {
+  --rp-c-brand: #3457b8;
+  --rp-c-brand-dark: #3457b8;
+  --rp-c-brand-darker: #27448f;
+  --rp-c-brand-light: #4a6fd4;
+  --rp-c-brand-lighter: #d7e0fb;
+  --rp-c-brand-tint: #3457b81f;
+}
+
+.dark {
+  --rp-c-brand: #b7caff;
+  --rp-c-brand-dark: #b7caff;
+  --rp-c-brand-darker: #8fabf5;
+  --rp-c-brand-light: #b7caff;
+  --rp-c-brand-lighter: #dce5ff;
+  --rp-c-brand-tint: #b7caff29;
+}
+
+.home-guide {
+  box-sizing: border-box;
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: 2rem 1.5rem 4rem;
+}
+
+.rp-doc svg[aria-roledescription] foreignObject p {
+  line-height: inherit;
+}

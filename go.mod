@@ -2,6 +2,8 @@ module github.com/devastion/anti-fraud-go
 
 go 1.25.0
 
+ignore ./docs/node_modules
+
 require modernc.org/sqlite v1.39.1
 
 require (
